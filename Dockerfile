@@ -1,4 +1,4 @@
-FROM node:22-alpine AS builder
+FROM node:24-alpine AS builder
 WORKDIR /app
 
 COPY server/package*.json ./server/
@@ -10,7 +10,7 @@ COPY server ./server
 COPY web ./web
 RUN npm --prefix server run build && npm --prefix web run build
 
-FROM node:22-alpine
+FROM node:24-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 ENV WAI_PORT=3800

@@ -1,114 +1,87 @@
-# wAi — Enterprise Knowledge Workspace & Local AI Agent
+# wAi — Enterprise Knowledge Workspace
 
-<p align="center">
-  <strong>English</strong> | <a href="./README_CN.md">简体中文</a>
-</p>
+[中文文档](./README_CN.md)
 
-**wAi** is a clean, self-hosted Knowledge Base & Agent Workspace built with **Vue 3 + TypeScript + Tailwind CSS** and a **Node.js + TypeScript** backend. It combines **document/chunk-level ACL pre-filtering**, **cross-department controlled shared spaces with DLP guards**, **native `llama.cpp` (`llama-server`) GGUF process hosting**, **real-time context budget metering & auto-compaction**, and **read-time verified long-term memory**.
+**wAi** is a standalone, self-hosted Enterprise Knowledge Workspace engineered for secure multi-department RAG, local `llama.cpp` GGUF inference management, chunk-level ACL isolation, persistent DLP protection, and production-grade reliability.
 
 ---
 
-## Key Features
+## Core Architecture & Engineering Capabilities
 
-- **Focused 4-Module Workspace**: `Chat`, `Knowledge Base (Department KB + Shared Space)`, `Agent Studio`, and `Settings Center` — zero bloat, zero external IM/sandbox/extension clutter.
-- **Enterprise RBAC + Department Tags + Chunk-Level ACL**:
-  - 4-tier account roles & clearance levels (`L1 Viewer` / `L2 Contributor` / `L3 Dept Admin` / `L4 Super Admin`) with multi-department tag assignment.
-  - **Pre-parse Chunk Mode Choice**: Choose between **Standard Chunk** (fast, minimal overhead for public docs) or **ACL Chunk** (pushes department tags, security clearance `L1–L4`, cross-dept allowlists, and DLP policies directly into every chunk for database-level pre-filtering and instant hot updates without re-embedding).
-  - **Zero Existence Disclosure**: Unauthorized chunks are silently excluded before ranking — normal users only see authorized result counts.
-- **Cross-Department Shared Space & DLP Guards**:
-  - Share specific files directly to target departments (`AI Cite Only` / `Read Only` / `Read & Download`) with optional expiration and one-click revocation.
-  - **Anti-Progressive-Extraction DLP**: Enforces per-turn quote length limits, cross-turn cumulative disclosure circuit-breakers per `(user, doc)`, automatic sensitive field redaction (phone, ID, email, API key, pricing), and dedicated shareable-summary-only mode.
-- **Real Account Auth & Department Invite Links**:
-  - Salted `scrypt` password hashing + HMAC-SHA256 session tokens.
-  - Generate **department-specific invite links** (`/?invite=WAI-DEPT-XXXXXX`) so teammates register and automatically receive the exact department & clearance level, or use open registration with admin approval.
-- **Unified Thinking & Context Budget Engine**:
-  - Single **`Thinking` effort menu** (`none` / `auto` / `minimal` / `low` / `medium` / `high` / `max`) directly in the chat composer.
-  - Real-time per-slot context window metering (`ctx_size / parallel_slots - output_reserve - thinking_reserve`) with automatic two-stage compaction (micro-compaction + structured checkpoint summary).
-- **Read-Time Verified Long-Term Memory**:
-  - Toggleable per-user long-term memory (shared across your own sessions when ON; strict session isolation when OFF).
-  - Tracks source document lineage (`sourceDocIds`) and re-verifies current ACL on every read; revoked source docs immediately disable derived memories, and untracked sensitive summaries fail closed by default.
-- **Native `llama.cpp` Engine Platform**:
-  - Recursive local `.gguf` directory scanner (validates `GGUF` magic header/version, detects quantization and `--mmproj` vision projectors).
-  - Managed local `llama-server` process spawning/stopping (`-m`, `--mmproj`, `-ngl`, `-c`, `-np`, `--flash-attn`, KV cache quantization, `--embeddings`, `--reranking`), live log viewer, remote node attach, and one-click model registration.
-- **Unified Data Capabilities**:
-  - **Parsers**: Local multi-engine parsing (`DocReader` / `MinerU` / `PaddleOCR-VL`) + Cloud document connectors (`Feishu`, `Notion`, `Yuque`, `DingTalk`, `Confluence`, `GitLab/GitHub`, `Google Docs`, `Tencent Docs`).
-  - **Storage**: `Local`, `MinIO`, `Amazon S3`, `Aliyun OSS`, `Tencent COS`.
+- **Dual Relational Persistence (SQLite WAL + PostgreSQL)**:
+  - Runs out-of-the-box on Node.js 24 built-in SQLite (`node:sqlite` WAL mode at `data/wai.db`) with zero native compilation.
+  - Switch seamlessly to PostgreSQL (`pg`) in production by setting `DATABASE_URL=postgres://...`.
+- **Full Hybrid RAG Retrieval Pipeline**:
+  - **Chunk-Level ACL Pre-Filter**: Evaluates department tags, L1–L4 security clearance, cross-department shares, and expiration *before* scoring — strict **Zero Existence Disclosure**.
+  - **Hybrid Vector + BM25 + RRF + Rerank**: Real dense embeddings via `llama.cpp` `/v1/embeddings` or OpenAI-compatible APIs (with deterministic 256-d fallback offline), bilingual CJK+Latin BM25 (`k1=1.5, b=0.75`), Reciprocal Rank Fusion, and live `llama.cpp` `/v1/reranking`.
+- **Persistent SQL-Backed Async Job Queue & Resilience**:
+  - SQL-backed worker pool (`wai_jobs`) with **idempotency-key deduplication**, exponential backoff retries, dead-letter tracking, and crash recovery.
+  - Three-state **Circuit Breaker** (`CLOSED / OPEN / HALF_OPEN`), concurrency semaphore governor, and explicit upstream timeouts (`AbortSignal.timeout`).
+- **Real Tokenizer Calibration & Stable Prompt Cache**:
+  - Real `cl100k_base` BPE counting (`gpt-tokenizer`) + exact `llama-server POST /tokenize` + online dynamic scale calibration from real `usage.prompt_tokens`.
+  - Strict static-prefix ordering (`System Prompt → Verified Long-Term Memory Snapshot → Context Checkpoint → Recent History → Current Turn Dynamic RAG attached ONLY to the latest user message`) with SHA-256 prefix fingerprinting.
+- **Default-Deny Auth & Persistent SQL DLP**:
+  - Global Default-Deny authentication middleware (`globalAuthGate`) + `requireSuperAdmin` RBAC + department invite links (`/?invite=...`).
+  - Cross-department Shared Space with SQL-persisted cumulative disclosure tracking (`wai_dlp_usage`), sensitive field redaction, per-turn quote caps, and read-time memory source-revocation checks.
+- **Real Cloud Document Connectors**:
+  - Asynchronous remote API sync for **GitHub**, **GitLab**, **Notion**, **Confluence**, **Yuque**, **Feishu**, and **Web URLs**, automatically chunking, embedding, and tagging default department ACLs.
+- **Native `llama.cpp` & Ollama Management**:
+  - Scan local `.gguf` directories, launch/stop managed `llama-server` nodes (Chat / Embedding / Rerank / VLM with `-ngl`, `-c`, `-np`, KV quantization, Flash Attention), inspect live logs, and register directly into the SQL model catalog.
 
 ---
 
-## Quick Start (Windows / macOS / Linux)
+## Quick Start
 
 ### Prerequisites
-- **Node.js 20+** (Node 22 or 24 LTS recommended) & **Git**
-- *(Optional)* `llama.cpp` (`llama-server`) if hosting local `.gguf` models directly
+- **Node.js 24+** (uses native `node:sqlite`)
+- Optional: PostgreSQL 15+ (via `DATABASE_URL`)
+- Optional: `llama-server` (`llama.cpp`) or Ollama for local GGUF inference
 
-### 1. Clone & Configure
+### Install & Run
+
 ```bash
 git clone https://github.com/wAillZhAIng/wAI_agnet.git
 cd wAI_agnet
-cp .env.example .env    # On Windows PowerShell: Copy-Item .env.example .env
-```
-> Edit `.env` to set a strong `WAI_AUTH_SECRET`, and optionally configure `LLAMA_SERVER_BIN` and `GGUF_MODELS_DIR`.
 
-### 2. Install, Build & Run
+# Install dependencies & build
+npm install
+npm --prefix server install && npm --prefix server run build
+npm --prefix web install && npm --prefix web run build
 
-#### Universal (All Platforms)
-```bash
-npm run install:all
-npm run build
-npm start
+# Start production server (default http://0.0.0.0:3800)
+node server/dist/index.js
 ```
 
-#### One-Click Scripts
-- **Windows (PowerShell)**:
-  ```powershell
-  .\start-wai.ps1        # Production mode (http://127.0.0.1:3800)
-  .\start-wai.ps1 -Dev   # Dev hot-reload mode (Web: 5178, Server: 3800)
-  ```
-- **macOS / Linux**:
-  ```bash
-  chmod +x start-wai.sh
-  ./start-wai.sh         # Production mode (http://127.0.0.1:3800)
-  ./start-wai.sh --dev   # Dev hot-reload mode
-  ```
-
-#### Docker Compose (Zero Node.js Setup)
+Or with Docker:
 ```bash
+cp .env.example .env
 docker compose up -d --build
 ```
 
----
-
-## First Login & Team Onboarding
-
-1. Open **`http://127.0.0.1:3800`** in your browser.
-2. Sign in with the default Super Admin (`L4`) account:
-   - **Username**: `admin`
-   - **Password**: `admin123`
-3. Go to **`Settings → Accounts & Department RBAC`**:
-   - Change the default `admin` password immediately.
-   - Customize your company departments.
-   - Generate **Department Invite Links** (auto-populated with your LAN IP) and send them to each department so teammates can register and automatically receive their department & clearance level.
-4. Go to **`Settings → llama.cpp Engine`** to configure your `llama-server` binary path and local `.gguf` folder:
-   - **Windows**: Download prebuilt `llama-server.exe` from llama.cpp releases.
-   - **macOS (Apple Silicon)**: `brew install llama.cpp` (`llama-server` is added to PATH with Metal GPU support).
-   - **Linux**: Install or build `llama-server` and place it in PATH or set its absolute path in Settings.
+### Default Super Admin Account
+On first boot with an empty database, wAi seeds a single clean administrator account:
+- **Username**: `admin`
+- **Password**: `admin123` (please change immediately after login in **Settings → Accounts & Department Permissions**)
 
 ---
 
 ## Project Structure
 
 ```text
-.
-├── server/               # Node.js + TypeScript backend (Auth, ACL/DLP engine, llama.cpp manager, API proxy)
-├── web/                  # Vue 3 + TypeScript + Tailwind CSS frontend
-├── .env.example          # Environment template (copy to .env)
-├── start-wai.ps1         # Windows launcher
-├── start-wai.sh          # macOS / Linux launcher
-├── Dockerfile            # Multi-stage container build
-└── docker-compose.yml    # One-command container deployment
+├── server/src/
+│   ├── db.ts                # Unified SQLite (Node 24 WAL) & PostgreSQL adapter
+│   ├── store.ts             # Async relational repository + atomic SQL DLP ledger
+│   ├── auth.ts              # HMAC auth + Default-Deny globalAuthGate + RBAC
+│   ├── ragEngine.ts         # ACL Pre-Filter + Hybrid Vector/BM25/RRF/Rerank + DLP + Memory Guard
+│   ├── jobQueue.ts          # Persistent SQL async job queue & worker pool
+│   ├── resilience.ts        # 3-state Circuit Breaker, backoff retry & concurrency governor
+│   ├── tokenizer.ts         # BPE gpt-tokenizer + llama /tokenize + online scale calibration
+│   ├── contextCompactor.ts  # Auto context compaction & checkpointing
+│   ├── cloudSync.ts         # Real remote sync for GitHub/GitLab/Notion/Confluence/Yuque/Feishu/URL
+│   ├── llamaManager.ts      # Managed & remote llama-server lifecycle + GGUF scanner
+│   └── index.ts             # Express API server & Prompt-Cache-stable Chat endpoint
+└── web/src/
+    ├── App.vue              # 3-module workspace shell (Chat / Knowledge Base / Settings)
+    ├── components/          # ChatView, KnowledgeView, LoginView & Settings tabs (incl. Queue & Breakers)
+    └── stores/wai.ts        # Pinia state store
 ```
-
-## License
-
-MIT

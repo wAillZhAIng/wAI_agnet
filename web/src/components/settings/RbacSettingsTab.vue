@@ -381,9 +381,9 @@ async function copyInviteUrl(code: string) {
 async function loadInvitesAndNetwork() {
   try {
     const [invRes, netRes] = await Promise.all([waiApi.listInvites(), waiApi.getNetworkInfo()])
-    invites.value = invRes.data
-    if (netRes.data.recommendedOrigin) {
-      inviteBaseOrigin.value = netRes.data.recommendedOrigin
+    invites.value = invRes.invites
+    if (netRes.recommendedOrigin) {
+      inviteBaseOrigin.value = netRes.recommendedOrigin
     }
     if (selectableInviteDepts.value.length) {
       inviteDraft.deptId = selectableInviteDepts.value[0].id
@@ -418,7 +418,7 @@ async function approvePending(u: WaiUser) {
   })
   await store.refreshAuthorizedData()
   const me = await waiApi.getMe()
-  store.switchableUsers = me.data.switchableUsers || []
+  store.switchableUsers = me.switchableUsers || []
   store.showToast(`已批准「${u.displayName}」并分配「${store.deptName(u.primaryDeptId)}」权限`)
 }
 
@@ -446,7 +446,7 @@ async function createUser() {
     userDraft.displayName = ''
     await store.refreshAuthorizedData()
     const me = await waiApi.getMe()
-    store.switchableUsers = me.data.switchableUsers || []
+    store.switchableUsers = me.switchableUsers || []
     store.showToast('员工账号创建成功')
   } catch (err: any) {
     store.showToast(err?.message || '创建失败')
@@ -472,7 +472,7 @@ async function saveUserEdit() {
   editingUser.value = null
   await store.refreshAuthorizedData()
   const me = await waiApi.getMe()
-  store.switchableUsers = me.data.switchableUsers || []
+  store.switchableUsers = me.switchableUsers || []
   store.showToast('账号权限与密码已更新')
 }
 

@@ -202,10 +202,10 @@
 
             <div class="flex items-center gap-1.5">
               <button
-                @click="registerWeKnora(inst.id)"
+                @click="registerModel(inst.id)"
                 class="px-2.5 py-1 rounded-md bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100"
               >
-                {{ inst.registeredWeKnoraModelId ? '重新同步模型库' : '注册至模型库' }}
+                {{ inst.registeredModelId ? '重新同步模型库' : '注册至模型库' }}
               </button>
               <button
                 @click="removeInst(inst.id)"
@@ -461,12 +461,12 @@ async function createInstance(startNow: boolean) {
   try {
     const res = await waiApi.createLlamaInstance({ ...form })
     await store.refreshLlamaAndStatus()
-    store.showToast(`已创建实例「${res.data.name}」`)
+    store.showToast(`已创建实例「${res.instance.name}」`)
     if (startNow) {
-      if (res.data.mode === 'managed') {
-        await startInst(res.data.id)
+      if (res.instance.mode === 'managed') {
+        await startInst(res.instance.id)
       } else {
-        await probeInst(res.data.id)
+        await probeInst(res.instance.id)
       }
     }
   } catch (err: any) {
@@ -479,7 +479,7 @@ async function startInst(id: string) {
   try {
     const res = await waiApi.startLlamaInstance(id)
     await store.refreshLlamaAndStatus()
-    store.showToast(res.data.status === 'running' ? 'llama-server 启动成功并已就绪！' : 'llama-server 正在加载模型，可打开日志查看进度')
+    store.showToast(res.runtime.status === 'running' ? 'llama-server 启动成功并已就绪！' : 'llama-server 正在加载模型，可打开日志查看进度')
   } catch (err: any) {
     store.showToast(`启动失败：${err?.message || err}`)
   } finally {
@@ -503,16 +503,16 @@ async function probeInst(id: string) {
   try {
     const res = await waiApi.probeLlamaInstance(id)
     await store.refreshLlamaAndStatus()
-    store.showToast(res.data.status === 'running' ? `节点在线 (${res.data.latencyMs}ms)` : `未检测到运行服务：${res.data.lastError || '离线'}`)
+    store.showToast(res.runtime.status === 'running' ? `节点在线 (${res.runtime.latencyMs}ms)` : `未检测到运行服务：${res.runtime.lastError || '离线'}`)
   } finally {
     busyId.value = ''
   }
 }
 
-async function registerWeKnora(id: string) {
+async function registerModel(id: string) {
   busyId.value = id
   try {
-    const res = await waiApi.registerLlamaToWeKnora(id)
+    const res = await waiApi.registerLlamaModel(id)
     await store.refreshLlamaAndStatus()
     store.showToast(res.message)
   } catch (err: any) {
@@ -535,6 +535,6 @@ async function openLogs(inst: LlamaInstance) {
 
 async function loadLogs(id: string) {
   const res = await waiApi.getLlamaLogs(id)
-  logLines.value = res.data
+  logLines.value = res.logs
 }
 </script>

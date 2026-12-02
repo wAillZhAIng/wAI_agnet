@@ -4,25 +4,28 @@ import {
   getStoredAuthToken,
   setAuthHeadersState,
   waiApi,
-  type AgentAccessLevel,
-  type AgentPermissionConfig,
+  type BreakerSnapshot,
   type CloudConnector,
   type ContextPolicyConfig,
   type Department,
   type GgufFileInfo,
+  type JobRecord,
   type KnowledgeDocument,
   type LlamaInstance,
-  type LongTermMemoryConfig,
+  type LongTermMemoryPolicy,
+  type LongTermMemoryState,
   type MemoryItem,
+  type ModelConfigRecord,
+  type ParserEngineRecord,
   type ReasoningEffort,
+  type StorageBackendRecord,
   type WaiGeneralConfig,
   type WaiSystemStatus,
   type WaiUser,
 } from '@/api/wai'
 
-export type MainView = 'chat' | 'kb' | 'agents' | 'settings'
+export type MainView = 'chat' | 'kb' | 'settings'
 export type SettingsTab =
-  | 'agent-perm'
   | 'rbac'
   | 'memory'
   | 'general'
@@ -31,6 +34,7 @@ export type SettingsTab =
   | 'ollama'
   | 'parser'
   | 'storage'
+  | 'jobs'
 
 export interface ChatCitation {
   idx: number
@@ -39,6 +43,9 @@ export interface ChatCitation {
   source: string
   page: string
   snippet: string
+  vectorScore?: number
+  bm25Score?: number
+  rerankScore?: number
   isCrossDeptShare?: boolean
   dlpNotice?: string
 }
@@ -50,6 +57,13 @@ export interface ChatMessage {
   thinking?: string
   steps?: Array<{ label: string; detail: string }>
   citations?: ChatCitation[]
+  meta?: {
+    model?: string
+    retrievalEngine?: string
+    rerankEngine?: string
+    promptPrefixFingerprint?: string
+    tokenScale?: number
+  }
   compactionMeta?: {
     compactedCount: number
     tokensBefore: number
@@ -65,23 +79,8 @@ export interface ChatSession {
   title: string
   updatedAt: string
   compactedSummary: string
+  lastPrefixFingerprint: string
   messages: ChatMessage[]
-}
-
-export interface WaiAgentItem {
-  id: string
-  name: string
-  badge: string
-  desc: string
-  model: string
-  rerank: string
-  kbs: string[]
-  strictCitation: boolean
-  allowKbWrite: boolean
-  allowWebSearch: boolean
-  topK: number
-  hybridWeight: number
-  prompt: string
 }
 
 export interface WaiKbItem {
@@ -89,45 +88,6 @@ export interface WaiKbItem {
   name: string
   type: '文档库' | 'Wiki' | 'FAQ'
   desc: string
-}
-
-export interface WaiModelItem {
-  id: string
-  name: string
-  type: 'Chat' | 'Embedding' | 'Rerank' | 'VLM'
-  source: 'llama.cpp' | 'Ollama' | 'OpenAI 兼容'
-  endpoint: string
-  isDefault: boolean
-}
-
-export interface WaiStorageItem {
-  id: string
-  name: string
-  provider: 'LOCAL' | 'MINIO' | 'S3' | 'OSS' | 'COS'
-  meta: string
-  isDefault: boolean
-}
-
-export interface WaiParserItem {
-  id: string
-  name: string
-  badge: string
-  status: 'online' | 'offline'
-  types: string[]
-  desc: string
-  endpoint: string
-}
-
-export interface CopilotMessage {
-  id: string
-  role: 'user' | 'bot'
-  text: string
-  approval?: {
-    action: string
-    danger?: boolean
-    status: 'pending' | 'approved' | 'rejected'
-    onApprove?: () => void
-  }
 }
 
 export const useWaiStore = defineStore('wai', () => {
@@ -139,7 +99,7 @@ export const useWaiStore = defineStore('wai', () => {
   const isImpersonating = ref(false)
   const switchableUsers = ref<WaiUser[]>([])
 
-  // RBAC & Shared Space State
+  // RBAC, Knowledge & Shared Space State
   const departments = ref<Department[]>([])
   const users = ref<WaiUser[]>([])
   const documents = ref<KnowledgeDocument[]>([])
@@ -148,51 +108,39 @@ export const useWaiStore = defineStore('wai', () => {
     sharedByUs: [],
   })
 
-  // UI Navigation State
+  // UI Navigation State (Pure 3-Module Knowledge Workspace)
   const currentView = ref<MainView>('chat')
   const settingsTab = ref<SettingsTab>('rbac')
   const darkMode = ref<boolean>(localStorage.getItem('wai-theme') === 'dark')
-  const copilotOpen = ref<boolean>(false)
   const toastMessage = ref<string>('')
   let toastTimer: number | undefined
 
   const systemStatus = ref<WaiSystemStatus>({
+    ok: true,
     brandName: 'wAi',
-    version: '1.1.0-wai',
-    weknora: { connected: false, url: 'http://127.0.0.1:8080' },
+    version: '2.0.0-standalone',
+    dbDialect: 'sqlite',
+    dbLabel: 'SQLite (WAL)',
     llamaBin: { found: false, binary: 'llama-server' },
     runningLlamaCount: 0,
     totalLlamaCount: 0,
+    tokenScale: 1,
+    breakers: [],
+    jobSummary: { queued: 0, running: 0, completed: 0, dead: 0 },
   })
 
   const generalConfig = ref<WaiGeneralConfig>({
     brandName: 'wAi',
-    weknoraApiUrl: 'http://127.0.0.1:8080',
-    weknoraApiKey: '',
     llamaServerBin: 'llama-server',
     ggufDirs: ['./models/gguf'],
     ollamaBaseUrl: 'http://127.0.0.1:11434',
-    defaultChatModel: '',
-    defaultEmbeddingModel: '',
-    defaultRerankModel: '',
-    defaultVlmModel: '',
+    defaultChatModelId: '',
+    defaultEmbeddingModelId: '',
+    defaultRerankModelId: '',
+    defaultVlmModelId: '',
   })
 
-  const agentPermissions = ref<AgentPermissionConfig>({
-    accessLevel: 'confirm',
-    workspaceCeiling: 'auto_write',
-    copilotName: 'wAi 控制台助手',
-    entry: 'sidebar',
-    layout: 'docked',
-    objectPermissions: {
-      manageAgents: true,
-      editKnowledge: true,
-      syncCloudDocs: true,
-      modifyModels: false,
-    },
-  })
-
-  const longTermMemory = ref<LongTermMemoryConfig>({
+  const longTermMemory = ref<LongTermMemoryState>({
     enabled: true,
     autoExtract: true,
     maxInjectItems: 12,
@@ -208,7 +156,6 @@ export const useWaiStore = defineStore('wai', () => {
     outputReserveTokens: 2048,
   })
 
-  // Unified Thinking Effort ('none' = disabled, others = enabled with specific model effort)
   const reasoningEffort = ref<ReasoningEffort>(
     (localStorage.getItem('wai-reasoning-effort') as ReasoningEffort) || 'medium',
   )
@@ -216,9 +163,10 @@ export const useWaiStore = defineStore('wai', () => {
   const sessions = ref<ChatSession[]>([
     {
       id: 'sess-1',
-      title: 'wAi 知识库与 ACL 权限检索测试',
+      title: 'wAi 混合检索与 ACL 问答',
       updatedAt: '今天',
       compactedSummary: '',
+      lastPrefixFingerprint: '',
       messages: [],
     },
   ])
@@ -230,25 +178,31 @@ export const useWaiStore = defineStore('wai', () => {
   const llamaInstances = ref<LlamaInstance[]>([])
   const ggufDirsStatus = ref<Array<{ path: string; exists: boolean; fileCount: number }>>([])
   const ggufFiles = ref<GgufFileInfo[]>([])
-  const ollamaStatus = ref<{ available: boolean; baseUrl: string; models: any[] }>({
-    available: false,
+  const ollamaStatus = ref<{ connected: boolean; baseUrl: string; models: any[]; error?: string }>({
+    connected: false,
     baseUrl: 'http://127.0.0.1:11434',
     models: [],
   })
+
+  const models = ref<ModelConfigRecord[]>([])
+  const localParsers = ref<ParserEngineRecord[]>([])
+  const storages = ref<StorageBackendRecord[]>([])
   const cloudConnectors = ref<CloudConnector[]>([])
+  const jobs = ref<JobRecord[]>([])
+  const breakers = ref<BreakerSnapshot[]>([])
 
   const kbs = ref<WaiKbItem[]>([
     {
       id: 'kb-1',
       name: '核心业务与架构文档库',
       type: '文档库',
-      desc: '支持普通 Chunk 与 ACL 权限切片双模式，按部门与密级自动硬过滤',
+      desc: '支持普通 Chunk 与 ACL 权限切片双模式，按部门与密级硬过滤 + 向量混合检索',
     },
     {
       id: 'kb-2',
       name: '研发技术 Wiki',
       type: 'Wiki',
-      desc: '对接语雀、Confluence 与研发内部加密架构文档',
+      desc: '对接 GitHub、GitLab、语雀、Confluence 与内部技术文档',
     },
     {
       id: 'kb-3',
@@ -258,95 +212,10 @@ export const useWaiStore = defineStore('wai', () => {
     },
   ])
 
-  const agents = ref<WaiAgentItem[]>([
-    {
-      id: 'ag-1',
-      name: '企业知识库问答专家',
-      badge: '默认',
-      desc: '强制执行切片级 ACL Pre-Filter 与跨部门 DLP 防泄漏护栏，严格溯源作答',
-      model: '主推理节点 (llama.cpp)',
-      rerank: '向量与重排节点 (llama.cpp)',
-      kbs: ['核心业务与架构文档库', '研发技术 Wiki', '公开指南与 FAQ 库'],
-      strictCitation: true,
-      allowKbWrite: false,
-      allowWebSearch: false,
-      topK: 5,
-      hybridWeight: 0.7,
-      prompt:
-        '你是 wAi 知识库助手。仅基于已通过 ACL 权限校验的授权切片与有效长期记忆作答，严格标注来源引用，绝不编造或泄露未授权信息。',
-    },
-    {
-      id: 'ag-2',
-      name: '知识库整理与摘要员',
-      badge: '可写入',
-      desc: '提炼文档要点、生成可共享脱敏摘要与标准 FAQ',
-      model: '主推理节点 (llama.cpp)',
-      rerank: '向量与重排节点 (llama.cpp)',
-      kbs: ['核心业务与架构文档库'],
-      strictCitation: true,
-      allowKbWrite: true,
-      allowWebSearch: false,
-      topK: 8,
-      hybridWeight: 0.6,
-      prompt: '负责将原始文档提炼为结构化要点与可供跨部门安全流转的脱敏摘要。',
-    },
-  ])
-
-  const models = ref<WaiModelItem[]>([
-    { id: 'm-1', name: 'Qwen3-32B-Q4_K_M', type: 'Chat', source: 'llama.cpp', endpoint: '127.0.0.1:8081/v1', isDefault: true },
-    { id: 'm-2', name: 'bge-m3-Q8_0', type: 'Embedding', source: 'llama.cpp', endpoint: '127.0.0.1:8082/v1', isDefault: true },
-    { id: 'm-3', name: 'bge-reranker-v2-m3', type: 'Rerank', source: 'llama.cpp', endpoint: '127.0.0.1:8082/v1', isDefault: true },
-    { id: 'm-4', name: 'DeepSeek-V3', type: 'Chat', source: 'OpenAI 兼容', endpoint: 'https://api.deepseek.com/v1', isDefault: false },
-  ])
-
-  const localParsers = ref<WaiParserItem[]>([
-    {
-      id: 'p-builtin',
-      name: 'DocReader (内置本地解析)',
-      badge: '默认',
-      status: 'online',
-      types: ['PDF', 'DOCX', 'MD', 'TXT', 'XLSX', 'PPTX', 'HTML'],
-      desc: '零外部云依赖的本地文档解析服务，秒级提取办公文档正文与表格。',
-      endpoint: 'gRPC / HTTP · DocReader',
-    },
-    {
-      id: 'p-mineru',
-      name: 'MinerU 自建深度解析',
-      badge: '高精度',
-      status: 'online',
-      types: ['复杂 PDF', '论文公式', '双栏排版', '跨页表格'],
-      desc: '面向复杂版面 PDF、财报与学术论文，精准还原 Markdown 与 LaTeX 公式。',
-      endpoint: 'http://127.0.0.1:8000',
-    },
-    {
-      id: 'p-paddle',
-      name: 'PaddleOCR-VL',
-      badge: '视觉 OCR',
-      status: 'online',
-      types: ['扫描件 PDF', 'PNG/JPG', '合同与发票图片'],
-      desc: '多语言视觉版面识别，专治扫描版 PDF 与图片文档文字提取。',
-      endpoint: 'http://127.0.0.1:8090',
-    },
-  ])
-
-  const storages = ref<WaiStorageItem[]>([
-    { id: 'st-1', name: '本地高速存储', provider: 'LOCAL', meta: './data/storage', isDefault: true },
-    { id: 'st-2', name: '内网 MinIO', provider: 'MINIO', meta: '127.0.0.1:9000 · bucket: wai-docs', isDefault: false },
-    { id: 'st-3', name: '阿里云 OSS', provider: 'OSS', meta: 'oss-cn-hangzhou · bucket: wai-archive', isDefault: false },
-  ])
-
-  const copilotMessages = ref<CopilotMessage[]>([
-    {
-      id: 'cp-0',
-      role: 'bot',
-      text: '你好！我是 wAi 控制台助手。我严格继承你当前登录账号的部门标签与权限等级（L1–L4），绝不越权读取未授权文档。\n\n所有修改操作均受「Agent 权限」三级审批策略约束。',
-    },
-  ])
-
+  const isSuperAdmin = computed(() => realUser.value?.role === 'super_admin')
   const runningLlamaChat = computed(() =>
     llamaInstances.value.find((i) => i.role === 'chat' && i.runtime?.status === 'running'),
   )
-
   const deptMap = computed(() => new Map(departments.value.map((d) => [d.id, d])))
 
   function deptName(deptId: string): string {
@@ -377,7 +246,7 @@ export const useWaiStore = defineStore('wai', () => {
     window.clearTimeout(toastTimer)
     toastTimer = window.setTimeout(() => {
       toastMessage.value = ''
-    }, 3000)
+    }, 3200)
   }
 
   async function initAuthAndLoad() {
@@ -390,10 +259,10 @@ export const useWaiStore = defineStore('wai', () => {
     }
     try {
       const me = await waiApi.getMe()
-      realUser.value = me.data.realUser
-      effectiveUser.value = me.data.effectiveUser
-      isImpersonating.value = me.data.isImpersonating
-      switchableUsers.value = me.data.switchableUsers || []
+      realUser.value = me.realUser
+      effectiveUser.value = me.effectiveUser
+      isImpersonating.value = me.isImpersonating
+      switchableUsers.value = me.switchableUsers || []
       authenticated.value = true
       await refreshAll()
     } catch {
@@ -406,14 +275,14 @@ export const useWaiStore = defineStore('wai', () => {
 
   async function login(username: string, password: string) {
     const res = await waiApi.login(username, password)
-    setAuthHeadersState(res.data.token || '', '')
-    realUser.value = res.data.realUser
-    effectiveUser.value = res.data.effectiveUser
+    setAuthHeadersState(res.token || '', '')
+    realUser.value = res.realUser
+    effectiveUser.value = res.effectiveUser
     isImpersonating.value = false
-    switchableUsers.value = res.data.switchableUsers || []
+    switchableUsers.value = res.switchableUsers || []
     authenticated.value = true
     await refreshAll()
-    showToast(`欢迎回来，${res.data.effectiveUser.displayName} (L${res.data.effectiveUser.clearanceLevel})`)
+    showToast(`欢迎回来，${res.effectiveUser.displayName} (L${res.effectiveUser.clearanceLevel})`)
   }
 
   async function completeInviteRegistration(data: {
@@ -425,7 +294,7 @@ export const useWaiStore = defineStore('wai', () => {
     realUser.value = data.realUser
     effectiveUser.value = data.effectiveUser
     isImpersonating.value = false
-    switchableUsers.value = []
+    switchableUsers.value = [data.effectiveUser]
     authenticated.value = true
     await refreshAll()
     showToast(`注册成功！已自动加入「${deptName(data.effectiveUser.primaryDeptId)}」 (L${data.effectiveUser.clearanceLevel})`)
@@ -447,18 +316,18 @@ export const useWaiStore = defineStore('wai', () => {
     const actAs = targetUserId === realUser.value.id ? '' : targetUserId
     setAuthHeadersState(getStoredAuthToken(), actAs)
     const me = await waiApi.getMe()
-    realUser.value = me.data.realUser
-    effectiveUser.value = me.data.effectiveUser
-    isImpersonating.value = me.data.isImpersonating
-    switchableUsers.value = me.data.switchableUsers || []
+    realUser.value = me.realUser
+    effectiveUser.value = me.effectiveUser
+    isImpersonating.value = me.isImpersonating
+    switchableUsers.value = me.switchableUsers || []
     await refreshAuthorizedData()
-    // Reset active chat view to fresh session for clean ACL testing
     sessions.value = [
       {
         id: `sess-${Date.now()}`,
         title: `${effectiveUser.value.displayName} 的对话`,
         updatedAt: '刚刚',
         compactedSummary: '',
+        lastPrefixFingerprint: '',
         messages: [],
       },
     ]
@@ -478,66 +347,83 @@ export const useWaiStore = defineStore('wai', () => {
       waiApi.getSharedSpace(),
       waiApi.getMemory(),
     ])
-    departments.value = deptRes.data
-    users.value = userRes.data
-    documents.value = docRes.data
-    sharedSpace.value = sharedRes.data
-    longTermMemory.value = memRes.data
+    departments.value = deptRes.departments
+    users.value = userRes.users
+    documents.value = docRes.documents
+    sharedSpace.value = sharedRes
+    longTermMemory.value = {
+      ...memRes.policy,
+      activeCount: memRes.activeCount,
+      items: memRes.items,
+    }
+  }
+
+  async function refreshJobsAndHealth() {
+    const [statusRes, jobsRes] = await Promise.all([waiApi.getStatus(), waiApi.listJobs(50)])
+    systemStatus.value = statusRes
+    jobs.value = jobsRes.jobs
+    breakers.value = jobsRes.breakers
   }
 
   async function refreshAll() {
     applyTheme()
+    if (!authenticated.value) return
     try {
-      const [statusRes, cfgRes, permRes, llamaRes, ggufRes, ccRes, ctxRes] = await Promise.all([
+      const [statusRes, ctxRes, modelsRes, parsersRes, storagesRes, ccRes, jobsRes] = await Promise.all([
         waiApi.getStatus(),
-        waiApi.getConfig(),
-        waiApi.getAgentPermissions(),
-        waiApi.listLlamaInstances(),
-        waiApi.scanGguf(),
-        waiApi.listCloudConnectors(),
         waiApi.getContextPolicy(),
+        waiApi.listModels(),
+        waiApi.listParsers(),
+        waiApi.listStorages(),
+        waiApi.listCloudConnectors(),
+        waiApi.listJobs(40),
       ])
-      systemStatus.value = statusRes.data
-      generalConfig.value = cfgRes.data
-      agentPermissions.value = permRes.data
-      llamaInstances.value = llamaRes.data
-      ggufDirsStatus.value = ggufRes.data.dirs
-      ggufFiles.value = ggufRes.data.files
-      cloudConnectors.value = ccRes.data
-      contextPolicy.value = ctxRes.data
+      systemStatus.value = statusRes
+      contextPolicy.value = ctxRes.policy
+      models.value = modelsRes.models
+      localParsers.value = parsersRes.parsers
+      storages.value = storagesRes.storages
+      cloudConnectors.value = ccRes.connectors
+      jobs.value = jobsRes.jobs
+      breakers.value = jobsRes.breakers
+      generalConfig.value.brandName = statusRes.brandName || 'wAi'
       document.title = `${generalConfig.value.brandName} — 知识库工作台`
 
-      if (authenticated.value) {
-        await refreshAuthorizedData()
+      await refreshAuthorizedData()
+
+      // Super-Admin protected infrastructure endpoints
+      if (isSuperAdmin.value) {
+        const [cfgRes, llamaRes, ggufRes] = await Promise.all([
+          waiApi.getConfig(),
+          waiApi.listLlamaInstances(),
+          waiApi.scanGguf(),
+        ])
+        generalConfig.value = cfgRes.general
+        llamaInstances.value = llamaRes.instances
+        ggufDirsStatus.value = ggufRes.dirs
+        ggufFiles.value = ggufRes.files
+        document.title = `${generalConfig.value.brandName} — 知识库工作台`
       }
     } catch {
-      // ignore transient network errors
+      // ignore transient startup errors
     }
   }
 
   async function saveGeneralConfig(patch: Partial<WaiGeneralConfig>) {
     const res = await waiApi.updateConfig(patch)
-    generalConfig.value = res.data
+    generalConfig.value = res.general
     document.title = `${generalConfig.value.brandName} — 知识库工作台`
-    await refreshLlamaAndStatus()
-    showToast('配置已保存')
+    if (isSuperAdmin.value) await refreshLlamaAndStatus()
+    showToast('配置已持久化保存')
   }
 
-  async function saveAgentPermissions(patch: Partial<AgentPermissionConfig>) {
-    const res = await waiApi.updateAgentPermissions(patch)
-    agentPermissions.value = res.data
-    showToast(res.weknoraSynced ? 'Agent 权限已保存并同步至核心引擎' : 'Agent 权限已保存')
-  }
-
-  async function saveLongTermMemory(
-    patch: Partial<Pick<LongTermMemoryConfig, 'enabled' | 'autoExtract' | 'maxInjectItems' | 'blockUntrackedSensitive'>>,
-  ) {
+  async function saveLongTermMemory(patch: Partial<LongTermMemoryPolicy>) {
     const res = await waiApi.updateMemory(patch)
-    longTermMemory.value = res.data
+    longTermMemory.value = { ...longTermMemory.value, ...res.policy }
     if (typeof patch.enabled === 'boolean') {
-      showToast(patch.enabled ? '长期记忆已开启：共享当前账号已校验记忆' : '长期记忆已关闭：各会话历史信息互不干扰')
+      showToast(patch.enabled ? '长期记忆已开启：仅注入已校验来源记忆' : '长期记忆已关闭：各会话严格隔离')
     } else {
-      showToast('长期记忆安全策略已保存')
+      showToast('长期记忆策略已保存')
     }
   }
 
@@ -549,20 +435,22 @@ export const useWaiStore = defineStore('wai', () => {
     sourceConfidence?: 'verified' | 'untracked'
     sensitivity?: 'normal' | 'sensitive'
   }) {
-    const res = await waiApi.addMemoryItem(payload)
-    longTermMemory.value = res.data
+    await waiApi.addMemoryItem(payload)
+    const memRes = await waiApi.getMemory()
+    longTermMemory.value = { ...memRes.policy, activeCount: memRes.activeCount, items: memRes.items }
     showToast('已沉淀至个人长期记忆（已记录来源追踪）')
   }
 
   async function deleteMemoryItem(id: string) {
-    const res = await waiApi.deleteMemoryItem(id)
-    longTermMemory.value = res.data
+    await waiApi.deleteMemoryItem(id)
+    const memRes = await waiApi.getMemory()
+    longTermMemory.value = { ...memRes.policy, activeCount: memRes.activeCount, items: memRes.items }
     showToast('已删除该条记忆')
   }
 
   async function saveContextPolicy(patch: Partial<ContextPolicyConfig>) {
     const res = await waiApi.updateContextPolicy(patch)
-    contextPolicy.value = res.data
+    contextPolicy.value = res.policy
     showToast('上下文压缩策略已更新')
   }
 
@@ -578,15 +466,11 @@ export const useWaiStore = defineStore('wai', () => {
       title: '新对话',
       updatedAt: '刚刚',
       compactedSummary: '',
+      lastPrefixFingerprint: '',
       messages: [],
     })
     activeSessionId.value = id
     currentView.value = 'chat'
-    showToast(
-      longTermMemory.value.enabled
-        ? '已新建对话（读取已通过来源权限校验的长期记忆）'
-        : '已新建独立对话（历史信息完全隔离）',
-    )
   }
 
   function selectSession(id: string) {
@@ -595,29 +479,25 @@ export const useWaiStore = defineStore('wai', () => {
   }
 
   async function refreshLlamaAndStatus() {
-    const [statusRes, llamaRes, ggufRes] = await Promise.all([
-      waiApi.getStatus(),
-      waiApi.listLlamaInstances(),
-      waiApi.scanGguf(),
-    ])
-    systemStatus.value = statusRes.data
-    llamaInstances.value = llamaRes.data
-    ggufDirsStatus.value = ggufRes.data.dirs
-    ggufFiles.value = ggufRes.data.files
+    const statusRes = await waiApi.getStatus()
+    systemStatus.value = statusRes
+    breakers.value = statusRes.breakers
+    if (isSuperAdmin.value) {
+      const [llamaRes, ggufRes, modelsRes] = await Promise.all([
+        waiApi.listLlamaInstances(),
+        waiApi.scanGguf(),
+        waiApi.listModels(),
+      ])
+      llamaInstances.value = llamaRes.instances
+      ggufDirsStatus.value = ggufRes.dirs
+      ggufFiles.value = ggufRes.files
+      models.value = modelsRes.models
+    }
   }
 
   async function refreshOllama() {
-    const res = await waiApi.getOllamaStatus()
-    ollamaStatus.value = res.data
-  }
-
-  function setAccessLevel(level: AgentAccessLevel) {
-    const order = { read_only: 0, confirm: 1, auto_write: 2 }
-    if (order[level] > order[agentPermissions.value.workspaceCeiling]) {
-      showToast('已受空间管理员设置的最高权限上限限制')
-      return
-    }
-    void saveAgentPermissions({ accessLevel: level })
+    if (!isSuperAdmin.value) return
+    ollamaStatus.value = await waiApi.getOllamaStatus()
   }
 
   return {
@@ -625,6 +505,7 @@ export const useWaiStore = defineStore('wai', () => {
     authenticated,
     realUser,
     effectiveUser,
+    isSuperAdmin,
     isImpersonating,
     switchableUsers,
     departments,
@@ -634,11 +515,9 @@ export const useWaiStore = defineStore('wai', () => {
     currentView,
     settingsTab,
     darkMode,
-    copilotOpen,
     toastMessage,
     systemStatus,
     generalConfig,
-    agentPermissions,
     longTermMemory,
     contextPolicy,
     reasoningEffort,
@@ -651,11 +530,11 @@ export const useWaiStore = defineStore('wai', () => {
     ollamaStatus,
     cloudConnectors,
     kbs,
-    agents,
     models,
     localParsers,
     storages,
-    copilotMessages,
+    jobs,
+    breakers,
     runningLlamaChat,
     deptName,
     roleLabel,
@@ -667,11 +546,11 @@ export const useWaiStore = defineStore('wai', () => {
     logout,
     switchPerspective,
     refreshAuthorizedData,
+    refreshJobsAndHealth,
     refreshAll,
     refreshLlamaAndStatus,
     refreshOllama,
     saveGeneralConfig,
-    saveAgentPermissions,
     saveLongTermMemory,
     addMemoryItem,
     deleteMemoryItem,
@@ -679,6 +558,5 @@ export const useWaiStore = defineStore('wai', () => {
     setReasoningEffort,
     createSession,
     selectSession,
-    setAccessLevel,
   }
 })

@@ -3,9 +3,10 @@
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
         <h2 class="text-base font-semibold">存储能力</h2>
-        <p class="text-slate-500 mt-0.5">管理原始本地上传文件、云文档快照与提取图片的持久化存储后端</p>
+        <p class="text-slate-500 mt-0.5">管理原始本地上传文件、云文档快照与提取图片的持久化存储后端（已持久化至数据库）</p>
       </div>
       <button
+        v-if="store.isSuperAdmin"
         @click="showAdd = !showAdd"
         class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500"
       >
@@ -13,7 +14,7 @@
       </button>
     </div>
 
-    <div v-if="showAdd" class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 grid sm:grid-cols-4 gap-3">
+    <div v-if="showAdd && store.isSuperAdmin" class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 grid sm:grid-cols-4 gap-3">
       <input v-model="draft.name" placeholder="名称，如 生产 S3 桶" class="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
       <select v-model="draft.provider" class="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
         <option value="LOCAL">LOCAL (本地磁盘)</option>
@@ -45,17 +46,15 @@
         </div>
 
         <div class="pt-2 border-t border-slate-200/70 dark:border-slate-800 flex items-center justify-between">
-          <button @click="store.showToast(`${s.name} 读写测试通过`)" class="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200">
-            测试连接
-          </button>
+          <span class="text-slate-400 font-mono">{{ s.id }}</span>
           <button
-            v-if="!s.isDefault"
+            v-if="!s.isDefault && store.isSuperAdmin"
             @click="setDefault(s.id)"
             class="text-indigo-600 dark:text-indigo-400 hover:underline"
           >
             设为默认
           </button>
-          <span v-else class="text-emerald-600 dark:text-emerald-400 font-medium">当前使用中</span>
+          <span v-else-if="s.isDefault" class="text-emerald-600 dark:text-emerald-400 font-medium">当前使用中</span>
         </div>
       </div>
     </div>
@@ -64,32 +63,33 @@
 
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
-import { useWaiStore, type WaiStorageItem } from '@/stores/wai'
+import { waiApi, type StorageBackendRecord } from '@/api/wai'
+import { useWaiStore } from '@/stores/wai'
 
 const store = useWaiStore()
 const showAdd = ref(false)
-const draft = reactive<{ name: string; provider: WaiStorageItem['provider']; meta: string }>({
+const draft = reactive<{ name: string; provider: StorageBackendRecord['provider']; meta: string }>({
   name: '',
   provider: 'MINIO',
   meta: '127.0.0.1:9000 · bucket: wai',
 })
 
-function setDefault(id: string) {
-  store.storages.forEach((s) => {
-    s.isDefault = s.id === id
-  })
-  store.showToast('已切换默认存储后端')
+async function setDefault(id: string) {
+  await waiApi.setDefaultStorage(id)
+  const list = await waiApi.listStorages()
+  store.storages = list.storages
+  store.showToast('默认存储后端已持久化更新')
 }
 
-function addStorage() {
+async function addStorage() {
   if (!draft.name.trim()) return
-  store.storages.push({
-    id: `st-${Date.now()}`,
+  await waiApi.addStorage({
     name: draft.name.trim(),
     provider: draft.provider,
     meta: draft.meta.trim() || 'default',
-    isDefault: false,
   })
+  const list = await waiApi.listStorages()
+  store.storages = list.storages
   draft.name = ''
   showAdd.value = false
   store.showToast('已新增存储后端')

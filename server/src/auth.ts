@@ -1,10 +1,18 @@
 import crypto from 'node:crypto'
-import type { Request, Response, NextFunction } from 'express'
-import { stateStore } from './store.js'
+import type { NextFunction, Request, Response } from 'express'
+import { repo } from './store.js'
 import type { ClearanceLevel, UserRoleCode, WaiUserPublic, WaiUserRecord } from './types.js'
 
 const TOKEN_SECRET = process.env.WAI_AUTH_SECRET || 'wai-local-hmac-secret-2026'
 const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+const PUBLIC_ALLOWLIST: Array<{ method: string; pattern: RegExp }> = [
+  { method: 'POST', pattern: /^\/api\/wai\/auth\/login$/ },
+  { method: 'POST', pattern: /^\/api\/wai\/auth\/register$/ },
+  { method: 'GET', pattern: /^\/api\/wai\/auth\/public-info$/ },
+  { method: 'GET', pattern: /^\/api\/wai\/invites\/verify\/[^/]+$/ },
+  { method: 'GET', pattern: /^\/health$/ },
+]
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(12).toString('hex')
@@ -74,9 +82,7 @@ export function verifyAuthToken(token: string): TokenPayload | null {
 }
 
 export interface AuthContext {
-  /** Real authenticated login account */
   realUser: WaiUserRecord
-  /** Effective user for ACL evaluation (may be impersonated when realUser is super_admin) */
   effectiveUser: WaiUserRecord
   isImpersonating: boolean
 }
@@ -89,21 +95,20 @@ declare global {
   }
 }
 
-export function resolveAuthFromRequest(req: Request): AuthContext | null {
+export async function resolveAuthFromRequest(req: Request): Promise<AuthContext | null> {
   const authHeader = String(req.headers.authorization || '')
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
   if (!token) return null
   const payload = verifyAuthToken(token)
   if (!payload) return null
 
-  const users = stateStore.get().users
-  const realUser = users.find((u) => u.id === payload.uid && u.status === 'active')
-  if (!realUser) return null
+  const realUser = await repo.findUserById(payload.uid)
+  if (!realUser || realUser.status !== 'active') return null
 
   const actAsId = String(req.headers['x-wai-act-as'] || '').trim()
   if (actAsId && realUser.role === 'super_admin' && actAsId !== realUser.id) {
-    const target = users.find((u) => u.id === actAsId && u.status === 'active')
-    if (target) {
+    const target = await repo.findUserById(actAsId)
+    if (target && target.status === 'active') {
       return { realUser, effectiveUser: target, isImpersonating: true }
     }
   }
@@ -111,26 +116,52 @@ export function resolveAuthFromRequest(req: Request): AuthContext | null {
   return { realUser, effectiveUser: realUser, isImpersonating: false }
 }
 
-export function requireAuth(req: Request, res: Response, next: NextFunction) {
-  const ctx = resolveAuthFromRequest(req)
-  if (!ctx) {
-    res.status(401).json({ success: false, message: '请先登录 wAi 账号' })
+/**
+ * Default-Deny Global Authentication Gate for ALL /api/wai/* routes.
+ * Any route not explicitly declared in PUBLIC_ALLOWLIST requires a valid signed token.
+ */
+export function globalAuthGate(req: Request, res: Response, next: NextFunction) {
+  if (!req.path.startsWith('/api/')) {
+    next()
     return
   }
-  req.waiAuth = ctx
-  next()
+  const isPublic = PUBLIC_ALLOWLIST.some(
+    (rule) => rule.method === req.method.toUpperCase() && rule.pattern.test(req.path),
+  )
+  if (isPublic) {
+    next()
+    return
+  }
+
+  void resolveAuthFromRequest(req)
+    .then((ctx) => {
+      if (!ctx) {
+        res.status(401).json({ success: false, message: '未授权访问，请先登录 wAi 账号' })
+        return
+      }
+      req.waiAuth = ctx
+      next()
+    })
+    .catch((err) => {
+      res.status(500).json({ success: false, message: `鉴权异常: ${err?.message || err}` })
+    })
 }
 
 export function requireSuperAdmin(req: Request, res: Response, next: NextFunction) {
-  const ctx = resolveAuthFromRequest(req)
-  if (!ctx) {
+  if (!req.waiAuth) {
     res.status(401).json({ success: false, message: '请先登录' })
     return
   }
-  if (ctx.realUser.role !== 'super_admin') {
+  if (req.waiAuth.realUser.role !== 'super_admin') {
+    void repo.addAudit(
+      req.waiAuth.effectiveUser.id,
+      req.waiAuth.effectiveUser.displayName,
+      'auth.denied',
+      req.path,
+      `越权访问管理接口被拦截 (role=${req.waiAuth.realUser.role})`,
+    )
     res.status(403).json({ success: false, message: '仅 L4 超级管理员可执行此操作' })
     return
   }
-  req.waiAuth = ctx
   next()
 }

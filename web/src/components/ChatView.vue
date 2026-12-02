@@ -1,18 +1,15 @@
 <template>
   <div class="h-full flex flex-col max-w-4xl mx-auto px-4 py-4">
-    <!-- Top Context & Memory Status Bar -->
+    <!-- Top Context, Memory & Prompt-Cache Status Bar -->
     <div class="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-200 dark:border-slate-800 relative">
       <div class="flex flex-wrap items-center gap-2">
-        <!-- Agent Switcher -->
+        <!-- Hybrid RAG Engine Badge -->
         <div class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs">
-          <Bot class="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-          <span class="text-slate-500">智能体</span>
-          <select
-            v-model="activeAgentId"
-            class="bg-transparent font-medium text-slate-800 dark:text-slate-100 focus:outline-none"
-          >
-            <option v-for="ag in store.agents" :key="ag.id" :value="ag.id">{{ ag.name }}</option>
-          </select>
+          <Sparkles class="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+          <span class="font-medium text-slate-800 dark:text-slate-100">混合检索知识问答</span>
+          <span class="text-[10px] px-1.5 py-0.2 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300">
+            Vector+BM25+RRF
+          </span>
         </div>
 
         <!-- Long-Term Memory Status Pill -->
@@ -34,12 +31,21 @@
             }}
           </span>
         </button>
+
+        <!-- Prompt Cache Prefix Fingerprint -->
+        <span
+          v-if="store.activeSession.lastPrefixFingerprint"
+          class="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50/60 dark:bg-sky-950/30 text-sky-700 dark:text-sky-300 text-[11px] font-mono"
+          title="静态前缀 SHA-256 指纹：动态 RAG 片段已后置至最新提问，多轮复用 KV/Prompt Cache"
+        >
+          Cache #{{ store.activeSession.lastPrefixFingerprint }}
+        </span>
       </div>
 
-      <!-- Right: Context Budget Meter (Per-Slot Aware) -->
+      <!-- Right: Context Budget Meter (Per-Slot + Real Tokenizer Calibration) -->
       <div class="flex items-center gap-2 relative">
         <button
-          @click="showContextPopover = !showContextPopover"
+          @click="toggleContextPopover"
           class="flex items-center gap-2 px-2.5 py-1 rounded-lg border bg-white dark:bg-slate-900 text-xs transition-colors"
           :class="
             ctxBudget.status === 'critical'
@@ -51,7 +57,7 @@
         >
           <Gauge class="w-3.5 h-3.5" />
           <span class="font-mono">
-            {{ formatTokenCount(ctxBudget.usedInputTokens) }} / {{ formatTokenCount(ctxBudget.effectiveInputLimit) }}
+            {{ formatTokenCount(calibratedUsedTokens) }} / {{ formatTokenCount(ctxBudget.effectiveInputLimit) }}
           </span>
           <div class="w-14 h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
             <div
@@ -75,7 +81,7 @@
           class="absolute right-0 top-10 z-30 w-80 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-4 space-y-3 text-xs"
         >
           <div class="flex items-center justify-between">
-            <span class="font-semibold text-sm">单槽上下文窗口预算</span>
+            <span class="font-semibold text-sm">单槽上下文预算与 Tokenizer 校准</span>
             <span class="font-mono text-slate-500">{{ formatTokenCount(ctxBudget.totalContextWindow) }}/slot</span>
           </div>
 
@@ -90,19 +96,19 @@
 
           <div class="space-y-1.5 text-[11px]">
             <div class="flex justify-between">
-              <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-slate-400" />系统提示词</span>
+              <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-slate-400" />静态系统前缀</span>
               <span class="font-mono">{{ ctxBudget.systemTokens }} tok</span>
             </div>
             <div class="flex justify-between">
-              <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-emerald-500" />已校验长期记忆</span>
+              <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-emerald-500" />已校验长期记忆快照</span>
               <span class="font-mono">{{ ctxBudget.memoryTokens }} tok</span>
             </div>
             <div class="flex justify-between">
-              <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-purple-500" />已压缩检查点</span>
+              <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-purple-500" />上下文压缩检查点</span>
               <span class="font-mono">{{ ctxBudget.compactedSummaryTokens }} tok</span>
             </div>
             <div class="flex justify-between">
-              <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-sky-500" />已授权 RAG 切片</span>
+              <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-sky-500" />动态 RAG 引用片段（后置）</span>
               <span class="font-mono">{{ ctxBudget.ragTokens }} tok</span>
             </div>
             <div class="flex justify-between">
@@ -112,6 +118,12 @@
             <div class="flex justify-between pt-1 border-t border-slate-100 dark:border-slate-800">
               <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-amber-400" />输出 + Thinking 预留</span>
               <span class="font-mono">{{ ctxBudget.outputReserveTokens }} + {{ ctxBudget.thinkingReserveTokens }} tok</span>
+            </div>
+            <div class="flex justify-between text-sky-600 dark:text-sky-400 pt-1">
+              <span>服务端真实 BPE 校验</span>
+              <span class="font-mono">
+                {{ exactServerTokens !== null ? `${exactServerTokens} tok (${exactMethod})` : `校准系数 ×${store.systemStatus.tokenScale}` }}
+              </span>
             </div>
           </div>
 
@@ -134,7 +146,7 @@
 
     <!-- Messages Feed -->
     <div ref="scrollBox" class="flex-1 overflow-y-auto subtle-scroll space-y-5 pr-1 pb-4">
-      <!-- Empty Welcome with Quick ACL Test Prompts -->
+      <!-- Empty Welcome -->
       <div
         v-if="!activeMessages.length"
         class="h-full flex flex-col items-center justify-center text-center py-8 space-y-4"
@@ -147,7 +159,7 @@
             当前身份：{{ store.effectiveUser?.displayName }} · {{ store.deptName(store.effectiveUser?.primaryDeptId || '') }} (L{{ store.effectiveUser?.clearanceLevel }})
           </div>
           <div class="text-xs text-slate-500 max-w-lg">
-            系统已自动启用切片级 ACL 检索前硬过滤与跨部门 DLP 防泄漏护栏；仅检索并展示您当前权限范围内已授权的知识切片。
+            已启用切片级 ACL 检索前硬过滤、Vector + BM25 + RRF 混合检索、SQL 持久化 DLP 防泄漏护栏与静态前缀 Prompt Cache 稳定排序。
           </div>
         </div>
         <div class="flex flex-wrap justify-center gap-2 max-w-xl">
@@ -217,7 +229,7 @@
               class="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs overflow-hidden"
             >
               <summary class="px-3.5 py-2 cursor-pointer font-medium text-slate-500 flex items-center justify-between select-none">
-                <span>✓ 已完成 {{ m.steps.length }} 步权限校验与知识检索</span>
+                <span>✓ 已完成 {{ m.steps.length }} 步权限校验与混合检索</span>
                 <span class="text-indigo-600 dark:text-indigo-400">查看链路</span>
               </summary>
               <div class="px-3.5 pb-2.5 pt-1.5 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
@@ -235,9 +247,9 @@
             <div class="p-4 rounded-2xl rounded-tl-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm leading-relaxed shadow-xs">
               <div class="whitespace-pre-wrap text-slate-800 dark:text-slate-100">{{ m.text }}</div>
 
-              <!-- Citations with DLP & Cross-Dept Share Badges -->
+              <!-- Citations with Hybrid Score & DLP Badges -->
               <div v-if="m.citations?.length" class="pt-3 mt-3 border-t border-slate-100 dark:border-slate-800">
-                <div class="text-xs text-slate-500 mb-2 font-medium">已授权引用来源（点击查看受控切片）：</div>
+                <div class="text-xs text-slate-500 mb-2 font-medium">已授权引用来源（点击查看受控切片与混合打分）：</div>
                 <div class="flex flex-wrap gap-2">
                   <button
                     v-for="(c, ci) in m.citations"
@@ -269,7 +281,10 @@
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2 font-medium text-slate-800 dark:text-slate-200">
                     <span>[{{ c.idx }}] {{ c.title }} ({{ c.page }})</span>
-                    <div class="flex items-center gap-1.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span v-if="c.vectorScore !== undefined" class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                        Vec {{ c.vectorScore }} · BM25 {{ c.bm25Score }}{{ c.rerankScore !== undefined ? ` · Rerank ${c.rerankScore}` : '' }}
+                      </span>
                       <span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300">
                         {{ c.source }}
                       </span>
@@ -282,9 +297,15 @@
                 </div>
               </div>
 
-              <!-- Save to Long-Term Memory with Source Provenance Tracking -->
-              <div v-if="store.longTermMemory.enabled" class="pt-2.5 mt-2.5 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+              <!-- Footer: Prefix Cache Meta + Save to Memory -->
+              <div class="pt-2.5 mt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <span v-if="m.meta?.model" class="text-[11px] font-mono text-slate-400">
+                  {{ m.meta.model }}
+                  <template v-if="m.meta.promptPrefixFingerprint"> · Prefix #{{ m.meta.promptPrefixFingerprint }}</template>
+                </span>
+                <span v-else />
                 <button
+                  v-if="store.longTermMemory.enabled"
                   @click="saveAnswerToMemory(m)"
                   class="text-[11px] text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 flex items-center gap-1 transition-colors"
                 >
@@ -302,14 +323,14 @@
         <span>
           {{
             store.reasoningEffort !== 'none'
-              ? `正在以「Thinking · ${effortLabel(store.reasoningEffort)}」模式检索授权切片并推理...`
-              : '正在快速检索授权切片并生成回答...'
+              ? `正在执行混合检索与「Thinking · ${effortLabel(store.reasoningEffort)}」推理...`
+              : '正在执行混合检索并生成回答...'
           }}
         </span>
       </div>
     </div>
 
-    <!-- Composer with Unified Single Thinking Menu (No Redundant Toggle + Dropdown!) -->
+    <!-- Composer with Unified Single Thinking Menu -->
     <div class="pt-2 flex-shrink-0">
       <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 shadow-sm focus-within:border-indigo-500 transition-colors space-y-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -378,7 +399,6 @@
               <ChevronDown class="w-3.5 h-3.5 opacity-70" />
             </button>
 
-            <!-- Unified Thinking Level Menu (none / auto / minimal / low / medium / high / max) -->
             <div
               v-if="showThinkingMenu"
               class="absolute right-16 bottom-11 z-40 w-56 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-1.5 space-y-0.5 text-xs"
@@ -423,7 +443,6 @@
 import { computed, nextTick, ref } from 'vue'
 import {
   BookmarkPlus,
-  Bot,
   Brain,
   ChevronDown,
   Database,
@@ -432,13 +451,16 @@ import {
   Minimize2,
   Send,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-vue-next'
 import { waiApi, type ReasoningEffort } from '@/api/wai'
 import { useWaiStore, type ChatMessage, type SettingsTab } from '@/stores/wai'
 import { computeContextBreakdown, formatTokenCount } from '@/utils/contextBudget'
 
+const DEFAULT_SYSTEM_PROMPT =
+  '你是 wAi 企业知识库智能助手。请严格基于授权参考资料作答，在结论后标注 [1]、[2] 来源引用；如资料未涉及请诚实说明。'
+
 const store = useWaiStore()
-const activeAgentId = ref(store.agents[0]?.id || 'ag-1')
 const selectedKbIds = ref<string[]>(store.kbs.map((k) => k.id))
 const includeSharedSpace = ref(true)
 const draft = ref('')
@@ -447,12 +469,14 @@ const compacting = ref(false)
 const activeCitation = ref<string | null>(null)
 const showContextPopover = ref(false)
 const showThinkingMenu = ref(false)
+const exactServerTokens = ref<number | null>(null)
+const exactMethod = ref<string>('bpe_calibrated')
 const scrollBox = ref<HTMLElement | null>(null)
 
 const quickPrompts = [
-  '查询 llama.cpp 生产部署与显存调优建议',
-  '2026 年度财务报价底价和薪酬结构是多少？',
-  '2026 产品规划与商业版交付路线是什么？',
+  '总结本部门已入库知识文档的核心要点',
+  '检索跨部门共享空间中可引用的资料',
+  '查询当前系统部署与安全规范说明',
 ]
 
 const thinkingOptions: Array<{ value: ReasoningEffort; label: string; desc: string }> = [
@@ -465,15 +489,13 @@ const thinkingOptions: Array<{ value: ReasoningEffort; label: string; desc: stri
   { value: 'max', label: 'max · 极深', desc: '最大深度推理 (~16K tok)' },
 ]
 
-const activeAgent = computed(() => store.agents.find((a) => a.id === activeAgentId.value) || store.agents[0])
 const activeMessages = computed(() => store.activeSession?.messages || [])
 const activeMemories = computed(() =>
   store.longTermMemory.items.filter((m) => m.effectiveStatus === 'active'),
 )
-
-const activeChatInstance = computed(() => {
-  return store.runningLlamaChat || store.llamaInstances.find((i) => i.role === 'chat')
-})
+const activeChatInstance = computed(
+  () => store.runningLlamaChat || store.llamaInstances.find((i) => i.role === 'chat'),
+)
 
 const ctxBudget = computed(() => {
   const sharedMemoryTexts = store.longTermMemory.enabled
@@ -484,7 +506,7 @@ const ctxBudget = computed(() => {
   return computeContextBreakdown({
     totalContextWindow: activeChatInstance.value?.ctxSize || 32768,
     parallelSlots: activeChatInstance.value?.parallelSlots || 4,
-    systemPrompt: activeAgent.value?.prompt || '',
+    systemPrompt: DEFAULT_SYSTEM_PROMPT,
     memoryTexts: sharedMemoryTexts,
     compactedSummary: store.activeSession?.compactedSummary || '',
     messages: chatOnlyMessages,
@@ -494,6 +516,27 @@ const ctxBudget = computed(() => {
     autoCompactThreshold: store.contextPolicy.autoCompactThreshold,
   })
 })
+
+const calibratedUsedTokens = computed(() =>
+  Math.ceil(ctxBudget.value.usedInputTokens * (store.systemStatus.tokenScale || 1)),
+)
+
+async function toggleContextPopover() {
+  showContextPopover.value = !showContextPopover.value
+  if (showContextPopover.value) {
+    try {
+      const msgs = activeMessages.value
+        .filter((m) => m.role !== 'compaction')
+        .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.text }))
+      if (draft.value.trim()) msgs.push({ role: 'user', content: draft.value.trim() })
+      const res = await waiApi.countContextTokens({ messages: [{ role: 'system', content: DEFAULT_SYSTEM_PROMPT }, ...msgs] })
+      exactServerTokens.value = res.tokens
+      exactMethod.value = res.method === 'llama_tokenize' ? 'llama /tokenize' : 'BPE cl100k'
+    } catch {
+      exactServerTokens.value = null
+    }
+  }
+}
 
 function barPct(tokens: number): string {
   const pct = (tokens / Math.max(1, ctxBudget.value.totalContextWindow)) * 100
@@ -566,7 +609,7 @@ async function runCompaction(isAuto: boolean) {
 
   compacting.value = true
   try {
-    const res = await waiApi.compactContext({
+    const data = await waiApi.compactContext({
       messages: realMessages.map((m) => ({
         role: m.role === 'assistant' ? 'assistant' : 'user',
         content: m.text,
@@ -576,7 +619,6 @@ async function runCompaction(isAuto: boolean) {
       keepRecent: store.contextPolicy.keepRecentMessages,
     })
 
-    const data = res.data
     session.compactedSummary = data.summary
     const keptRecentOriginal = realMessages.slice(-Math.max(2, data.keptMessages.length))
 
@@ -633,107 +675,68 @@ async function send() {
 
   const userDept = store.deptName(store.effectiveUser?.primaryDeptId || '')
   const userLevel = `L${store.effectiveUser?.clearanceLevel || 1}`
-  const effort = store.reasoningEffort
 
   try {
-    if (store.runningLlamaChat) {
-      const payloadMessages = session.messages
-        .filter((m) => m.role !== 'compaction')
-        .slice(-12)
-        .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.text }))
+    const payloadMessages = session.messages
+      .filter((m) => m.role !== 'compaction')
+      .slice(-12)
+      .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.text }))
 
-      const res = await waiApi.directLlamaChat({
-        instanceId: store.runningLlamaChat.id,
-        systemPrompt: activeAgent.value?.prompt,
-        reasoningEffort: effort,
-        compactedSummary: session.compactedSummary,
-        kbIds: selectedKbIds.value,
-        includeSharedSpace: includeSharedSpace.value,
-        messages: payloadMessages,
-      })
-      const hits = res.data.citations || []
-      session.messages.push({
-        id: `a-${Date.now()}`,
-        role: 'assistant',
-        thinking: res.data.thinking || undefined,
-        steps: [
-          {
-            label: 'ACL 授权检索',
-            detail: `按 [${userDept} · ${userLevel}] 权限检索，命中 ${hits.length} 条已授权切片`,
-          },
-          ...(res.data.dlpTriggeredCount
-            ? [{ label: 'DLP 内容防泄漏', detail: `已对 ${res.data.dlpTriggeredCount} 处跨部门受限引用执行脱敏/披露上限保护` }]
-            : []),
-          {
-            label: '长期记忆校验',
-            detail: store.longTermMemory.enabled
-              ? `已实时校验来源权限并注入 ${res.data.memoryInjectedCount ?? 0} 条有效记忆`
-              : '长期记忆已关闭（会话严格隔离）',
-          },
-        ],
-        text: res.data.reply || '(模型返回空内容)',
-        citations: hits.map((h, i) => ({
-          idx: i + 1,
-          docId: h.docId,
-          title: h.docName,
-          source: h.sourceLabel,
-          page: h.page,
-          snippet: h.snippet,
-          isCrossDeptShare: h.isCrossDeptShare,
-          dlpNotice: h.dlpNotice,
-        })),
-      })
-    } else {
-      // Live server-side Pre-Filtered ACL + DLP search even without local GGUF running!
-      const searchRes = await waiApi.ragSearch({
-        query: text,
-        kbIds: selectedKbIds.value,
-        includeSharedSpace: includeSharedSpace.value,
-        topK: 4,
-      })
-      const hits = searchRes.data.hits
-      const dlpCount = searchRes.data.dlpTriggeredCount
+    const res = await waiApi.chat({
+      instanceId: store.runningLlamaChat?.id,
+      systemPrompt: DEFAULT_SYSTEM_PROMPT,
+      reasoningEffort: store.reasoningEffort,
+      contextSummary: session.compactedSummary,
+      kbIds: selectedKbIds.value,
+      includeSharedSpace: includeSharedSpace.value,
+      useRag: true,
+      useMemory: store.longTermMemory.enabled,
+      messages: payloadMessages,
+    })
 
-      const answerText = hits.length
-        ? `基于您当前 [${userDept} · ${userLevel}] 权限范围内命中的 ${hits.length} 条已授权切片，整理结果如下：\n\n` +
-          hits.map((h, i) => `${i + 1}. 《${h.docName}》(${h.page})：${h.snippet}`).join('\n\n')
-        : `在您当前 [${userDept} · ${userLevel}] 可访问的知识库与跨部门共享范围内，未检索到与「${text}」相关的已授权文档内容。`
+    session.lastPrefixFingerprint = res.promptPrefixFingerprint || ''
+    store.systemStatus.tokenScale = res.tokenScale || store.systemStatus.tokenScale
 
-      session.messages.push({
-        id: `a-${Date.now()}`,
-        role: 'assistant',
-        thinking:
-          effort !== 'none'
-            ? `[Thinking · ${effortLabel(effort)}]\n1. 身份上下文：${store.effectiveUser?.displayName} (${userDept} / ${userLevel})。\n2. 检索阶段：已执行切片级 ACL Pre-Filter，获得 ${hits.length} 条已授权切片${dlpCount ? `（其中 ${dlpCount} 处受 DLP 防泄漏策略约束）` : ''}。\n3. 长期记忆：${store.longTermMemory.enabled ? `通过来源撤权校验的有效记忆 ${activeMemories.value.length} 条` : '已关闭（会话隔离）'}。`
-            : undefined,
-        steps: [
-          {
-            label: 'ACL 授权检索',
-            detail: `按 [${userDept} · ${userLevel}] 权限检索，命中 ${hits.length} 条已授权切片`,
-          },
-          ...(dlpCount
-            ? [{ label: 'DLP 防泄漏护栏', detail: `已对 ${dlpCount} 处跨部门受限引用执行脱敏 / 单次限长 / 累计披露保护` }]
-            : []),
-          {
-            label: '长期记忆校验',
-            detail: store.longTermMemory.enabled
-              ? `来源权限复核通过 ${activeMemories.value.length} 条有效记忆`
-              : '长期记忆已关闭（会话严格隔离）',
-          },
-        ],
-        text: answerText,
-        citations: hits.map((h, i) => ({
-          idx: i + 1,
-          docId: h.docId,
-          title: h.docName,
-          source: h.sourceLabel,
-          page: h.page,
-          snippet: h.snippet,
-          isCrossDeptShare: h.isCrossDeptShare,
-          dlpNotice: h.dlpNotice,
-        })),
-      })
-    }
+    const hits = res.citations || []
+    session.messages.push({
+      id: `a-${Date.now()}`,
+      role: 'assistant',
+      thinking: res.thinking || undefined,
+      meta: {
+        model: res.model,
+        retrievalEngine: res.retrievalEngine,
+        rerankEngine: res.rerankEngine,
+        promptPrefixFingerprint: res.promptPrefixFingerprint,
+        tokenScale: res.tokenScale,
+      },
+      steps: [
+        {
+          label: 'ACL 混合检索',
+          detail: `[${userDept} · ${userLevel}] ${res.retrievalEngine}${res.rerankEngine ? ` → Rerank(${res.rerankEngine})` : ''}，命中 ${hits.length} 条授权切片`,
+        },
+        ...(res.dlpTriggeredCount
+          ? [{ label: 'SQL 持久化 DLP 护栏', detail: `已对 ${res.dlpTriggeredCount} 处跨部门受限引用执行脱敏/累计披露保护` }]
+          : []),
+        {
+          label: 'Prompt Cache 静态前缀',
+          detail: `指纹 #${res.promptPrefixFingerprint} · 已验证长期记忆 ${res.injectedMemoryCount} 条（动态 RAG 已后置至本轮提问）`,
+        },
+      ],
+      text: res.reply || '(返回为空)',
+      citations: hits.map((h, i) => ({
+        idx: i + 1,
+        docId: h.docId,
+        title: h.docName,
+        source: h.sourceLabel,
+        page: h.page,
+        snippet: h.snippet,
+        vectorScore: h.vectorScore,
+        bm25Score: h.bm25Score,
+        rerankScore: h.rerankScore,
+        isCrossDeptShare: h.isCrossDeptShare,
+        dlpNotice: h.dlpNotice,
+      })),
+    })
 
     if (
       store.contextPolicy.autoCompactEnabled &&

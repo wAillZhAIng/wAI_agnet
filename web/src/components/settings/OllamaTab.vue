@@ -8,12 +8,12 @@
       <span
         class="px-2.5 py-1 rounded-full border"
         :class="
-          store.ollamaStatus.available
+          store.ollamaStatus.connected
             ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
             : 'border-slate-200 dark:border-slate-700 text-slate-500'
         "
       >
-        {{ store.ollamaStatus.available ? '● 服务可用' : '○ 未检测到本地 Ollama' }}
+        {{ store.ollamaStatus.connected ? '● 服务可用' : '○ 未检测到本地 Ollama' }}
       </span>
     </div>
 

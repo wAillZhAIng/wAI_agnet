@@ -7,7 +7,7 @@
   <!-- Real Account Password Login View -->
   <LoginView v-else-if="!store.authenticated" />
 
-  <!-- Main Authenticated Workspace -->
+  <!-- Main Authenticated Workspace (Pure 3-Module Knowledge Workspace) -->
   <div v-else class="flex h-screen w-full overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
     <!-- Mobile Backdrop -->
     <div
@@ -16,7 +16,7 @@
       class="fixed inset-0 z-30 bg-black/40 md:hidden"
     />
 
-    <!-- Left Slim Sidebar (Kept Minimal: 4 Core Modules) -->
+    <!-- Left Slim Sidebar (3 Core Modules: Chat / Knowledge Base / Settings) -->
     <aside
       class="fixed md:static inset-y-0 left-0 z-40 w-64 flex-shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col transition-transform duration-200"
       :class="mobileNavOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'"
@@ -34,8 +34,8 @@
           <div class="leading-tight">
             <div class="flex items-center gap-1.5">
               <span class="font-bold text-base tracking-tight">{{ store.generalConfig.brandName }}</span>
-              <span class="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-medium">
-                Agent
+              <span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-medium">
+                RAG
               </span>
             </div>
             <div class="text-[11px] text-slate-500">知识库工作台</div>
@@ -43,7 +43,7 @@
         </button>
       </div>
 
-      <!-- Primary 4 Modules -->
+      <!-- Primary 3 Modules -->
       <nav class="p-3 space-y-1 flex-shrink-0">
         <button
           v-for="item in navItems"
@@ -90,22 +90,8 @@
         </button>
       </div>
 
-      <!-- Footer: Copilot + Account Identity + Super-Admin Perspective Switcher -->
-      <div class="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 flex-shrink-0">
-        <button
-          @click="store.copilotOpen = !store.copilotOpen"
-          class="w-full flex items-center justify-between px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 hover:border-indigo-500 transition-colors text-xs"
-        >
-          <span class="flex items-center gap-2 font-medium truncate">
-            <Sparkles class="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 flex-shrink-0" />
-            <span class="truncate">{{ store.agentPermissions.copilotName }}</span>
-          </span>
-          <span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 text-[11px] flex-shrink-0">
-            {{ permShortLabel }}
-          </span>
-        </button>
-
-        <!-- Account Card -->
+      <!-- Footer: Account Identity + Super-Admin Perspective Switcher -->
+      <div class="p-3 border-t border-slate-200 dark:border-slate-800 flex-shrink-0">
         <div class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/80 space-y-2">
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0">
@@ -184,21 +170,37 @@
           <span class="hidden sm:inline text-xs text-slate-500 truncate">· {{ currentSubtitle }}</span>
         </div>
 
-        <div class="flex items-center gap-2 flex-shrink-0">
+        <div class="flex items-center gap-2 flex-shrink-0 text-xs">
+          <!-- DB Persistence Badge -->
           <button
-            @click="goLlamaSettings"
-            class="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-500 text-xs"
+            @click="goSettings('general')"
+            class="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-500"
+            title="当前关系型数据库持久化引擎"
           >
-            <Cpu class="w-3.5 h-3.5 text-indigo-600" />
-            <span>llama.cpp ({{ store.systemStatus.runningLlamaCount }}/{{ store.systemStatus.totalLlamaCount }} 运行)</span>
+            <Database class="w-3.5 h-3.5 text-emerald-600" />
+            <span>{{ store.systemStatus.dbDialect === 'postgres' ? 'PostgreSQL' : 'SQLite' }}</span>
           </button>
 
+          <!-- Async Queue & Circuit Breaker Monitor Shortcut -->
           <button
-            @click="store.copilotOpen = !store.copilotOpen"
-            class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-500 flex items-center gap-1.5"
+            @click="goSettings('jobs')"
+            class="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-500"
+            title="查看异步任务队列与熔断保护状态"
           >
-            <Sparkles class="w-3.5 h-3.5" />
-            <span>操控助手</span>
+            <Activity class="w-3.5 h-3.5 text-sky-600" />
+            <span>
+              队列 {{ store.systemStatus.jobSummary.running + store.systemStatus.jobSummary.queued }} 活跃
+            </span>
+          </button>
+
+          <!-- llama.cpp Status -->
+          <button
+            v-if="store.isSuperAdmin"
+            @click="goSettings('llama')"
+            class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-500"
+          >
+            <Cpu class="w-3.5 h-3.5 text-indigo-600" />
+            <span>llama.cpp ({{ store.systemStatus.runningLlamaCount }}/{{ store.systemStatus.totalLlamaCount }})</span>
           </button>
         </div>
       </header>
@@ -207,13 +209,9 @@
       <main class="flex-1 overflow-y-auto subtle-scroll min-h-0">
         <ChatView v-if="store.currentView === 'chat'" />
         <KnowledgeView v-else-if="store.currentView === 'kb'" />
-        <AgentStudioView v-else-if="store.currentView === 'agents'" />
         <SettingsView v-else />
       </main>
     </div>
-
-    <!-- Right Docked wAi Console Copilot -->
-    <CopilotDrawer />
 
     <!-- Global Toast -->
     <div
@@ -228,25 +226,23 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import {
+  Activity,
   BookOpen,
-  Bot,
   Cpu,
+  Database,
   Eye,
   LogOut,
   Menu,
   MessageSquare,
   Moon,
   Settings,
-  Sparkles,
   Sun,
 } from 'lucide-vue-next'
-import AgentStudioView from '@/components/AgentStudioView.vue'
 import ChatView from '@/components/ChatView.vue'
-import CopilotDrawer from '@/components/CopilotDrawer.vue'
 import KnowledgeView from '@/components/KnowledgeView.vue'
 import LoginView from '@/components/LoginView.vue'
 import SettingsView from '@/components/settings/SettingsView.vue'
-import { useWaiStore, type MainView } from '@/stores/wai'
+import { useWaiStore, type MainView, type SettingsTab } from '@/stores/wai'
 
 const store = useWaiStore()
 const mobileNavOpen = ref(false)
@@ -254,7 +250,6 @@ const mobileNavOpen = ref(false)
 const navItems = computed(() => [
   { key: 'chat' as MainView, label: '智能对话', icon: MessageSquare },
   { key: 'kb' as MainView, label: '知识库', icon: BookOpen, count: store.documents.length },
-  { key: 'agents' as MainView, label: '智能体', icon: Bot, count: store.agents.length },
   { key: 'settings' as MainView, label: '设置中心', icon: Settings },
 ])
 
@@ -262,23 +257,16 @@ const currentTitle = computed(() => {
   switch (store.currentView) {
     case 'chat': return '智能对话'
     case 'kb': return '知识库'
-    case 'agents': return '智能体工作室'
     default: return '设置中心'
   }
 })
 
 const currentSubtitle = computed(() => {
   switch (store.currentView) {
-    case 'chat': return '切片级 ACL 硬过滤 · DLP 防泄漏 · 本地 llama.cpp 推理'
-    case 'kb': return '部门知识库与跨部门受控共享空间'
-    case 'agents': return '知识库智能体配置与权限边界管理'
-    default: return '账号与部门权限 · 长期记忆 · llama.cpp · 解析与存储'
+    case 'chat': return 'Hybrid 向量+BM25+Rerank · 切片 ACL 硬过滤 · 静态前缀 Prompt Cache'
+    case 'kb': return '部门知识库、异步向量入库队列与跨部门受控共享空间'
+    default: return '账号与部门权限 · 长期记忆 · llama.cpp · 解析与队列运维'
   }
-})
-
-const permShortLabel = computed(() => {
-  const l = store.agentPermissions.accessLevel
-  return l === 'read_only' ? '只读' : l === 'confirm' ? '确认后改' : '自动执行'
 })
 
 function go(view: MainView) {
@@ -291,8 +279,8 @@ function selectSessionAndClose(id: string) {
   mobileNavOpen.value = false
 }
 
-function goLlamaSettings() {
-  store.settingsTab = 'llama'
+function goSettings(tab: SettingsTab) {
+  store.settingsTab = tab
   store.currentView = 'settings'
 }
 

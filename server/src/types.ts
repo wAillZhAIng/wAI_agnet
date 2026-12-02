@@ -1,7 +1,6 @@
 export type LlamaRole = 'chat' | 'embedding' | 'rerank' | 'vlm'
 export type LlamaInstanceMode = 'managed' | 'remote'
 export type KvQuantType = 'f16' | 'q8_0' | 'q4_0'
-export type AgentAccessLevel = 'read_only' | 'confirm' | 'auto_write'
 export type ReasoningEffort = 'none' | 'auto' | 'minimal' | 'low' | 'medium' | 'high' | 'max'
 
 export type UserRoleCode = 'super_admin' | 'dept_admin' | 'contributor' | 'viewer'
@@ -52,7 +51,7 @@ export interface DeptInviteLink {
   clearanceLevel: ClearanceLevel
   createdById: string
   createdByName: string
-  maxUses: number // 0 = unlimited
+  maxUses: number
   usedCount: number
   expiresAt?: string | null
   active: boolean
@@ -87,8 +86,9 @@ export interface KnowledgeChunkRecord {
   page: string
   content: string
   chunkMode: ChunkMode
-  /** Redundant ACL metadata pushed down to chunk level for pre-filtering */
   acl: DocumentAcl
+  embedding?: number[]
+  embeddingModel?: string
 }
 
 export interface KnowledgeDocRecord {
@@ -102,7 +102,7 @@ export interface KnowledgeDocRecord {
   ownerId: string
   ownerName: string
   ownerDeptId: string
-  status: 'ready' | 'syncing'
+  status: 'ready' | 'processing' | 'failed'
   chunkCount: number
   acl: DocumentAcl
   updatedAt: string
@@ -126,7 +126,7 @@ export interface LlamaInstanceConfig {
   apiKey?: string
   extraArgs?: string
   autoStart?: boolean
-  registeredWeKnoraModelId?: string
+  registeredModelId?: string
   createdAt: string
   updatedAt: string
 }
@@ -155,18 +155,34 @@ export interface GgufFileInfo {
   modifiedAt: string
 }
 
-export interface AgentPermissionConfig {
-  accessLevel: AgentAccessLevel
-  workspaceCeiling: AgentAccessLevel
-  copilotName: string
-  entry: 'sidebar' | 'floating' | 'palette'
-  layout: 'docked' | 'floating'
-  objectPermissions: {
-    manageAgents: boolean
-    editKnowledge: boolean
-    syncCloudDocs: boolean
-    modifyModels: boolean
-  }
+export interface ModelConfigRecord {
+  id: string
+  name: string
+  type: 'Chat' | 'Embedding' | 'Rerank' | 'VLM'
+  source: 'llama.cpp' | 'Ollama' | 'OpenAI 兼容'
+  endpoint: string
+  apiKey?: string
+  ctxSize?: number
+  isDefault: boolean
+  createdAt: string
+}
+
+export interface ParserEngineRecord {
+  id: string
+  name: string
+  badge: string
+  status: 'online' | 'offline'
+  types: string[]
+  desc: string
+  endpoint: string
+}
+
+export interface StorageBackendRecord {
+  id: string
+  name: string
+  provider: 'LOCAL' | 'MINIO' | 'S3' | 'OSS' | 'COS'
+  meta: string
+  isDefault: boolean
 }
 
 export interface MemoryItem {
@@ -175,22 +191,18 @@ export interface MemoryItem {
   content: string
   category: 'preference' | 'fact' | 'project' | 'decision'
   sourceSession?: string
-  /** Document IDs this memory was derived from for read-time ACL re-verification */
   sourceDocIds: string[]
-  /** Whether source lineage is reliably tracked; untracked sensitive items fail closed */
   sourceConfidence: 'verified' | 'untracked'
   sensitivity: 'normal' | 'sensitive'
   expiresAt?: string | null
   createdAt: string
 }
 
-export interface LongTermMemoryConfig {
+export interface LongTermMemoryPolicy {
   enabled: boolean
   autoExtract: boolean
   maxInjectItems: number
-  /** Conservative invalidation for sensitive memories without reliable source tracking */
   blockUntrackedSensitive: boolean
-  items: MemoryItem[]
 }
 
 export interface ContextPolicyConfig {
@@ -202,33 +214,53 @@ export interface ContextPolicyConfig {
 
 export interface CloudConnectorConfig {
   id: string
-  type: string
+  type: 'feishu' | 'notion' | 'yuque' | 'dingtalk' | 'confluence' | 'github' | 'gitlab' | 'web_url'
   name: string
   description: string
   enabled: boolean
   status: 'connected' | 'idle' | 'error'
-  authType: 'oauth' | 'token' | 'pat'
+  authType: 'oauth' | 'token' | 'pat' | 'public'
   endpoint?: string
+  targetRef?: string
+  token?: string
   tokenMasked?: string
-  defaultDeptId?: string
-  defaultSecurityLevel?: ClearanceLevel
+  defaultDeptId: string
+  defaultSecurityLevel: ClearanceLevel
+  defaultChunkMode: ChunkMode
   syncIntervalMinutes: number
   parseAttachments: boolean
   syncedDocs: number
   lastSyncAt?: string
+  lastError?: string
 }
 
 export interface WaiGeneralConfig {
   brandName: string
-  weknoraApiUrl: string
-  weknoraApiKey: string
   llamaServerBin: string
   ggufDirs: string[]
   ollamaBaseUrl: string
-  defaultChatModel: string
-  defaultEmbeddingModel: string
-  defaultRerankModel: string
-  defaultVlmModel: string
+  defaultChatModelId: string
+  defaultEmbeddingModelId: string
+  defaultRerankModelId: string
+  defaultVlmModelId: string
+}
+
+export interface JobRecord {
+  id: string
+  type: 'doc.ingest' | 'cloud.sync' | 'doc.reacl'
+  idempotencyKey: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'dead'
+  payload: Record<string, unknown>
+  result?: Record<string, unknown>
+  error?: string
+  attempts: number
+  maxAttempts: number
+  progress: number
+  createdBy: string
+  createdAt: string
+  startedAt?: string
+  finishedAt?: string
+  updatedAt: string
 }
 
 export interface AuditLogEntry {
@@ -239,19 +271,4 @@ export interface AuditLogEntry {
   target: string
   detail: string
   createdAt: string
-}
-
-export interface WaiPersistentState {
-  general: WaiGeneralConfig
-  agentPermissions: AgentPermissionConfig
-  longTermMemory: LongTermMemoryConfig
-  contextPolicy: ContextPolicyConfig
-  departments: Department[]
-  users: WaiUserRecord[]
-  invites: DeptInviteLink[]
-  documents: KnowledgeDocRecord[]
-  chunks: KnowledgeChunkRecord[]
-  auditLogs: AuditLogEntry[]
-  llamaInstances: LlamaInstanceConfig[]
-  cloudConnectors: CloudConnectorConfig[]
 }

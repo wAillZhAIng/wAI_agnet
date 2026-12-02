@@ -95,7 +95,21 @@
             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
               <tr v-for="d in filteredDocs" :key="d.id" class="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
                 <td class="py-3 px-4">
-                  <div class="font-medium text-slate-800 dark:text-slate-100">{{ d.name }}</div>
+                  <div class="flex items-center gap-2">
+                    <span class="font-medium text-slate-800 dark:text-slate-100">{{ d.name }}</span>
+                    <span
+                      v-if="d.status === 'processing'"
+                      class="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-[10px]"
+                    >
+                      ◌ 异步向量化中
+                    </span>
+                    <span
+                      v-else-if="d.status === 'failed'"
+                      class="px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[10px]"
+                    >
+                      ✕ 入库失败
+                    </span>
+                  </div>
                   <div class="text-[11px] text-slate-400 mt-0.5">{{ d.chunkCount }} 切片 · 上传者 {{ d.ownerName }}</div>
                 </td>
                 <td class="py-3 px-4">
@@ -138,13 +152,21 @@
                   <div v-else class="text-slate-400">仅本部门可见</div>
                 </td>
                 <td class="py-3 px-4 text-slate-500">{{ d.platform }} · {{ d.parser }}</td>
-                <td class="py-3 px-4 text-right">
+                <td class="py-3 px-4 text-right space-x-1.5">
                   <button
                     v-if="d.canManageAcl"
                     @click="openAclDrawer(d)"
                     class="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-xs font-medium"
                   >
                     权限与共享
+                  </button>
+                  <button
+                    v-if="d.canManageAcl"
+                    @click="removeDoc(d.id, d.name)"
+                    class="px-2 py-1 rounded-lg text-slate-400 hover:text-rose-500 text-xs"
+                    title="删除文档"
+                  >
+                    删除
                   </button>
                   <span v-else class="text-[11px] text-slate-400">
                     {{ d.isCrossDeptShare ? sharePermLabel(d.effectivePermission || 'ai_cite_only') : '只读' }}
@@ -649,18 +671,38 @@ async function submitImport() {
     return
   }
   try {
-    await waiApi.importDocument({
+    const res = await waiApi.importDocument({
       ...importForm,
-      platform: importForm.origin === 'cloud' ? '飞书云文档' : '本地文件',
-      parser: importForm.origin === 'cloud' ? '云端结构化解析' : 'DocReader',
+      platform: importForm.origin === 'cloud' ? '云端导入' : '本地文件',
+      parser: importForm.origin === 'cloud' ? '云端结构化解析' : '内置文档解析器',
     })
     importOpen.value = false
     importForm.name = ''
     importForm.sampleContent = ''
     await store.refreshAuthorizedData()
-    store.showToast(`文档已按「${importForm.chunkMode === 'acl' ? 'ACL Chunk' : '普通 Chunk'}」模式解析入库`)
+    await store.refreshJobsAndHealth()
+    store.showToast(
+      res.deduplicated
+        ? `已幂等复用已有入库任务 (${res.job.id})`
+        : `已推入异步向量化队列 (${res.job.id})，正在切分与生成向量...`,
+    )
+    // Refresh after async worker completes embedding
+    window.setTimeout(() => {
+      void store.refreshAuthorizedData()
+      void store.refreshJobsAndHealth()
+    }, 900)
   } catch (err: any) {
     store.showToast(err?.message || '导入失败')
+  }
+}
+
+async function removeDoc(id: string, name: string) {
+  try {
+    await waiApi.deleteDocument(id)
+    await store.refreshAuthorizedData()
+    store.showToast(`已删除文档「${name}」及其切片`)
+  } catch (err: any) {
+    store.showToast(err?.message || '删除失败')
   }
 }
 

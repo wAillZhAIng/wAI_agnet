@@ -8,10 +8,10 @@ services:
       - WAI_PORT=3800
       - WAI_HOST=0.0.0.0
       - WAI_AUTH_SECRET=${WAI_AUTH_SECRET:-change-me-to-a-strong-random-secret}
+      - DATABASE_URL=${DATABASE_URL:-}
       - GGUF_MODELS_DIR=/models
       - LLAMA_SERVER_BIN=llama-server
       - OLLAMA_BASE_URL=http://host.docker.internal:11434
-      - WEKNORA_API_URL=http://host.docker.internal:8080
     volumes:
       - ./data:/app/data
       - ./models:/models:ro

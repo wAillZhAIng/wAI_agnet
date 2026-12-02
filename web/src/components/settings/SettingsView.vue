@@ -1,7 +1,7 @@
 <template>
   <div class="max-w-6xl mx-auto p-4 sm:p-6">
     <div class="grid md:grid-cols-12 gap-5 items-start">
-      <!-- Streamlined 3-Group Settings Navigation -->
+      <!-- Streamlined 3-Group Settings Navigation (No Agent Permissions!) -->
       <div class="md:col-span-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-4">
         <div v-for="group in navGroups" :key="group.label">
           <div class="px-2.5 pb-1.5 text-xs font-semibold text-slate-400 uppercase tracking-wide">
@@ -34,13 +34,13 @@
       <!-- Active Tab View -->
       <div class="md:col-span-9 min-w-0">
         <RbacSettingsTab v-if="store.settingsTab === 'rbac'" />
-        <AgentPermissionTab v-else-if="store.settingsTab === 'agent-perm'" />
         <MemoryTab v-else-if="store.settingsTab === 'memory'" />
         <LlamaEngineTab v-else-if="store.settingsTab === 'llama'" />
         <ModelsTab v-else-if="store.settingsTab === 'models'" />
         <OllamaTab v-else-if="store.settingsTab === 'ollama'" />
         <ParserTab v-else-if="store.settingsTab === 'parser'" />
         <StorageTab v-else-if="store.settingsTab === 'storage'" />
+        <JobsAndHealthTab v-else-if="store.settingsTab === 'jobs'" />
         <GeneralTab v-else />
       </div>
     </div>
@@ -48,9 +48,10 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useWaiStore, type SettingsTab } from '@/stores/wai'
-import AgentPermissionTab from './AgentPermissionTab.vue'
 import GeneralTab from './GeneralTab.vue'
+import JobsAndHealthTab from './JobsAndHealthTab.vue'
 import LlamaEngineTab from './LlamaEngineTab.vue'
 import MemoryTab from './MemoryTab.vue'
 import ModelsTab from './ModelsTab.vue'
@@ -61,30 +62,34 @@ import StorageTab from './StorageTab.vue'
 
 const store = useWaiStore()
 
-const navGroups: Array<{ label: string; items: Array<{ key: SettingsTab; label: string; tag?: string }> }> = [
+const navGroups = computed<Array<{ label: string; items: Array<{ key: SettingsTab; label: string; tag?: string }> }>>(() => [
   {
-    label: 'Agent 与权限',
+    label: '账号与记忆',
     items: [
       { key: 'rbac', label: '账号与部门权限', tag: 'ACL' },
-      { key: 'agent-perm', label: 'Agent 权限' },
       { key: 'memory', label: '长期记忆' },
-      { key: 'general', label: '常规与连接' },
+      { key: 'general', label: '常规与数据库' },
     ],
   },
   {
     label: '模型与推理引擎',
     items: [
       { key: 'models', label: '模型管理' },
-      { key: 'llama', label: 'llama.cpp 引擎', tag: '托管' },
-      { key: 'ollama', label: 'Ollama 引擎' },
+      ...(store.isSuperAdmin
+        ? [
+            { key: 'llama' as SettingsTab, label: 'llama.cpp 引擎', tag: '托管' },
+            { key: 'ollama' as SettingsTab, label: 'Ollama 引擎' },
+          ]
+        : []),
     ],
   },
   {
-    label: '数据能力',
+    label: '数据与运维',
     items: [
-      { key: 'parser', label: '解析能力', tag: '本地+云' },
+      { key: 'parser', label: '解析与云端同步', tag: '本地+云' },
       { key: 'storage', label: '存储能力' },
+      { key: 'jobs', label: '任务队列与熔断', tag: 'Queue' },
     ],
   },
-]
+])
 </script>

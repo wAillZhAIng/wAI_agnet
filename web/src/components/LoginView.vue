@@ -221,7 +221,7 @@ async function checkInviteCode() {
   errorMsg.value = ''
   try {
     const res = await waiApi.verifyInvite(code)
-    verifiedInvite.value = res.data
+    verifiedInvite.value = res.invite
   } catch (err: any) {
     verifiedInvite.value = null
     errorMsg.value = err?.message || '邀请码无效'
@@ -252,13 +252,12 @@ async function submitRegister() {
       inviteCode: regForm.inviteCode.trim() || undefined,
       primaryDeptId: regForm.primaryDeptId || undefined,
     })
-    if (res.data.pendingApproval) {
+    if (res.pendingApproval) {
       successMsg.value = res.message || '注册申请已提交，等待管理员审批。'
       regForm.password = ''
     } else {
-      // Remove ?invite= from URL cleanly after auto-login
       window.history.replaceState({}, '', window.location.pathname)
-      await store.completeInviteRegistration(res.data)
+      await store.completeInviteRegistration(res)
     }
   } catch (err: any) {
     errorMsg.value = err?.message || '注册失败'
@@ -270,8 +269,8 @@ async function submitRegister() {
 onMounted(async () => {
   try {
     const info = await waiApi.getPublicInfo()
-    brandName.value = info.data.brandName || 'wAi'
-    publicDepartments.value = info.data.departments || []
+    brandName.value = info.brandName || 'wAi'
+    publicDepartments.value = info.departments || []
     if (publicDepartments.value.length) {
       regForm.primaryDeptId = publicDepartments.value[0].id
     }
