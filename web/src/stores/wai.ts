@@ -34,7 +34,6 @@ export type SettingsTab =
   | 'ollama'
   | 'parser'
   | 'storage'
-  | 'jobs'
 
 export interface ChatCitation {
   idx: number

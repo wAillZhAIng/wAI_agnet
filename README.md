@@ -82,6 +82,6 @@ On first boot with an empty database, wAi seeds a single clean administrator acc
 │   └── index.ts             # Express API server & Prompt-Cache-stable Chat endpoint
 └── web/src/
     ├── App.vue              # 3-module workspace shell (Chat / Knowledge Base / Settings)
-    ├── components/          # ChatView, KnowledgeView, LoginView & Settings tabs (incl. Queue & Breakers)
+    ├── components/          # ChatView, KnowledgeView, LoginView & Settings tabs
     └── stores/wai.ts        # Pinia state store
 ```

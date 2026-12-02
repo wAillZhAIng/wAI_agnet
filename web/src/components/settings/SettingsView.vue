@@ -40,7 +40,6 @@
         <OllamaTab v-else-if="store.settingsTab === 'ollama'" />
         <ParserTab v-else-if="store.settingsTab === 'parser'" />
         <StorageTab v-else-if="store.settingsTab === 'storage'" />
-        <JobsAndHealthTab v-else-if="store.settingsTab === 'jobs'" />
         <GeneralTab v-else />
       </div>
     </div>
@@ -51,7 +50,6 @@
 import { computed } from 'vue'
 import { useWaiStore, type SettingsTab } from '@/stores/wai'
 import GeneralTab from './GeneralTab.vue'
-import JobsAndHealthTab from './JobsAndHealthTab.vue'
 import LlamaEngineTab from './LlamaEngineTab.vue'
 import MemoryTab from './MemoryTab.vue'
 import ModelsTab from './ModelsTab.vue'
@@ -84,11 +82,10 @@ const navGroups = computed<Array<{ label: string; items: Array<{ key: SettingsTa
     ],
   },
   {
-    label: '数据与运维',
+    label: '数据能力',
     items: [
       { key: 'parser', label: '解析与云端同步', tag: '本地+云' },
       { key: 'storage', label: '存储能力' },
-      { key: 'jobs', label: '任务队列与熔断', tag: 'Queue' },
     ],
   },
 ])

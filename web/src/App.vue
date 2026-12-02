@@ -181,18 +181,6 @@
             <span>{{ store.systemStatus.dbDialect === 'postgres' ? 'PostgreSQL' : 'SQLite' }}</span>
           </button>
 
-          <!-- Async Queue & Circuit Breaker Monitor Shortcut -->
-          <button
-            @click="goSettings('jobs')"
-            class="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-500"
-            title="查看异步任务队列与熔断保护状态"
-          >
-            <Activity class="w-3.5 h-3.5 text-sky-600" />
-            <span>
-              队列 {{ store.systemStatus.jobSummary.running + store.systemStatus.jobSummary.queued }} 活跃
-            </span>
-          </button>
-
           <!-- llama.cpp Status -->
           <button
             v-if="store.isSuperAdmin"
@@ -226,7 +214,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import {
-  Activity,
   BookOpen,
   Cpu,
   Database,
@@ -264,8 +251,8 @@ const currentTitle = computed(() => {
 const currentSubtitle = computed(() => {
   switch (store.currentView) {
     case 'chat': return 'Hybrid 向量+BM25+Rerank · 切片 ACL 硬过滤 · 静态前缀 Prompt Cache'
-    case 'kb': return '部门知识库、异步向量入库队列与跨部门受控共享空间'
-    default: return '账号与部门权限 · 长期记忆 · llama.cpp · 解析与队列运维'
+    case 'kb': return '部门知识库与跨部门受控共享空间'
+    default: return '账号与部门权限 · 长期记忆 · llama.cpp · 解析与存储'
   }
 })
 
