@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
-import { Pool } from 'pg'
+import { Pool, type PoolClient } from 'pg'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -12,13 +12,20 @@ export interface SqlRow {
   [key: string]: any
 }
 
-export interface WaiDatabase {
-  readonly dialect: DbDialect
-  readonly label: string
-  init(): Promise<void>
+export interface SqlExecutor {
   query<T extends SqlRow = SqlRow>(sql: string, params?: unknown[]): Promise<T[]>
   get<T extends SqlRow = SqlRow>(sql: string, params?: unknown[]): Promise<T | undefined>
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>
+  advisoryLock(lockKey: string): Promise<void>
+}
+
+export interface WaiDatabase extends SqlExecutor {
+  readonly dialect: DbDialect
+  readonly label: string
+  readonly hasPgVector: boolean
+  readonly hasSqliteFts5: boolean
+  init(): Promise<void>
+  transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T>
   close(): Promise<void>
 }
 
@@ -64,6 +71,7 @@ const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS wai_documents (
     id TEXT PRIMARY KEY,
     kb_id TEXT NOT NULL,
+    folder_path TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     origin TEXT NOT NULL,
     platform TEXT NOT NULL,
@@ -125,12 +133,19 @@ const SCHEMA_STATEMENTS = [
     max_attempts INTEGER NOT NULL DEFAULT 3,
     progress INTEGER NOT NULL DEFAULT 0,
     created_by TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL DEFAULT '',
+    owner_dept_id TEXT NOT NULL DEFAULT '',
+    worker_id TEXT,
+    lease_expires_at TEXT,
+    next_run_at TEXT,
+    content_sha256 TEXT,
     created_at TEXT NOT NULL,
     started_at TEXT,
     finished_at TEXT,
     updated_at TEXT NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_wai_jobs_status ON wai_jobs (status, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_jobs_status ON wai_jobs (status, next_run_at, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_jobs_owner ON wai_jobs (owner_user_id, created_at)`,
   `CREATE TABLE IF NOT EXISTS wai_audit_logs (
     id TEXT PRIMARY KEY,
     actor_id TEXT NOT NULL,
@@ -140,6 +155,205 @@ const SCHEMA_STATEMENTS = [
     detail TEXT NOT NULL,
     created_at TEXT NOT NULL
   )`,
+  // ==================== Phase 2 Unified Model, Agent, Skill, MCP, Session & Run Tables ====================
+  `CREATE TABLE IF NOT EXISTS wai_models (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    source TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    api_key_enc TEXT NOT NULL DEFAULT '',
+    is_external INTEGER NOT NULL DEFAULT 0,
+    ctx_size INTEGER NOT NULL DEFAULT 32768,
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS wai_agents (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    icon TEXT NOT NULL DEFAULT '✦',
+    description TEXT NOT NULL DEFAULT '',
+    system_prompt TEXT NOT NULL DEFAULT '',
+    primary_model_id TEXT NOT NULL DEFAULT '',
+    visibility TEXT NOT NULL DEFAULT 'private',
+    owner_id TEXT NOT NULL,
+    owner_name TEXT NOT NULL,
+    owner_dept_id TEXT NOT NULL,
+    rag_enabled INTEGER NOT NULL DEFAULT 1,
+    agentic_rag_enabled INTEGER NOT NULL DEFAULT 1,
+    kb_ids_json TEXT NOT NULL DEFAULT '[]',
+    include_shared_space INTEGER NOT NULL DEFAULT 1,
+    memory_enabled INTEGER NOT NULL DEFAULT 1,
+    skill_ids_json TEXT NOT NULL DEFAULT '[]',
+    mcp_tool_ids_json TEXT NOT NULL DEFAULT '[]',
+    max_turns INTEGER NOT NULL DEFAULT 6,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_agents_owner ON wai_agents (owner_id, owner_dept_id)`,
+  `CREATE TABLE IF NOT EXISTS wai_skills (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL DEFAULT '1.0',
+    description TEXT NOT NULL DEFAULT '',
+    trigger_hints_json TEXT NOT NULL DEFAULT '[]',
+    markdown_body TEXT NOT NULL DEFAULT '',
+    required_tools_json TEXT NOT NULL DEFAULT '[]',
+    has_scripts INTEGER NOT NULL DEFAULT 0,
+    script_files_json TEXT NOT NULL DEFAULT '[]',
+    script_approved INTEGER NOT NULL DEFAULT 0,
+    script_approved_by TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS wai_mcp_servers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    transport TEXT NOT NULL,
+    command TEXT,
+    args_json TEXT NOT NULL DEFAULT '[]',
+    endpoint TEXT,
+    env_enc TEXT NOT NULL DEFAULT '',
+    env_keys_json TEXT NOT NULL DEFAULT '[]',
+    auth_enc TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'offline',
+    last_error TEXT,
+    last_connected_at TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS wai_mcp_tools (
+    id TEXT PRIMARY KEY,
+    server_id TEXT NOT NULL,
+    server_name TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    input_schema_json TEXT NOT NULL DEFAULT '{}',
+    risk_level TEXT NOT NULL DEFAULT 'read',
+    require_approval INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_mcp_tools_server ON wai_mcp_tools (server_id)`,
+  `CREATE TABLE IF NOT EXISTS wai_sessions (
+    id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    compacted_summary TEXT NOT NULL DEFAULT '',
+    last_prefix_fingerprint TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_sessions_owner ON wai_sessions (owner_user_id, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS wai_messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    thinking TEXT,
+    steps_json TEXT,
+    citations_json TEXT,
+    attachments_json TEXT,
+    meta_json TEXT,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_messages_session ON wai_messages (session_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS wai_message_archives (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    batch_label TEXT NOT NULL,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    summary_text TEXT NOT NULL,
+    raw_messages_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_archives_session ON wai_message_archives (session_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS wai_pinned_facts (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_pinned_session ON wai_pinned_facts (session_id, owner_user_id)`,
+  `CREATE TABLE IF NOT EXISTS wai_attachments (
+    id TEXT PRIMARY KEY,
+    session_id TEXT,
+    owner_user_id TEXT NOT NULL,
+    owner_dept_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    storage_path TEXT NOT NULL,
+    parsed_text TEXT NOT NULL DEFAULT '',
+    token_count INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_attachments_owner ON wai_attachments (owner_user_id, session_id)`,
+  `CREATE TABLE IF NOT EXISTS wai_agent_runs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    primary_model_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    turns INTEGER NOT NULL DEFAULT 0,
+    tool_calls INTEGER NOT NULL DEFAULT 0,
+    ttft_ms INTEGER,
+    total_ms INTEGER,
+    prompt_tokens INTEGER,
+    cached_tokens INTEGER,
+    cache_hit_rate REAL,
+    cache_source TEXT,
+    degraded_reason TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_runs_owner ON wai_agent_runs (owner_user_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS wai_tool_approvals (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    tool_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    server_name TEXT NOT NULL,
+    risk_level TEXT NOT NULL,
+    sanitized_args_json TEXT NOT NULL,
+    raw_args_enc TEXT NOT NULL,
+    resume_state_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'waiting_approval',
+    resolved_by TEXT,
+    resolved_at TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_approvals_owner ON wai_tool_approvals (owner_user_id, status, created_at)`,
+]
+
+const SAFE_ALTER_MIGRATIONS = [
+  `ALTER TABLE wai_documents ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE wai_jobs ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE wai_jobs ADD COLUMN owner_dept_id TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE wai_jobs ADD COLUMN worker_id TEXT`,
+  `ALTER TABLE wai_jobs ADD COLUMN lease_expires_at TEXT`,
+  `ALTER TABLE wai_jobs ADD COLUMN next_run_at TEXT`,
+  `ALTER TABLE wai_jobs ADD COLUMN content_sha256 TEXT`,
 ]
 
 function convertPlaceholdersToPg(sql: string): string {
@@ -150,7 +364,10 @@ function convertPlaceholdersToPg(sql: string): string {
 class SqliteAdapter implements WaiDatabase {
   readonly dialect: DbDialect = 'sqlite'
   readonly label: string
+  readonly hasPgVector = false
+  hasSqliteFts5 = false
   private db: DatabaseSync
+  private txChain: Promise<unknown> = Promise.resolve()
 
   constructor(dbPath: string) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true })
@@ -160,10 +377,26 @@ class SqliteAdapter implements WaiDatabase {
 
   async init() {
     this.db.exec('PRAGMA journal_mode = WAL;')
-    this.db.exec('PRAGMA busy_timeout = 5000;')
+    this.db.exec('PRAGMA busy_timeout = 8000;')
     this.db.exec('PRAGMA foreign_keys = ON;')
     for (const stmt of SCHEMA_STATEMENTS) {
       this.db.exec(stmt)
+    }
+    for (const alter of SAFE_ALTER_MIGRATIONS) {
+      try {
+        this.db.exec(alter)
+      } catch {
+        // column already exists
+      }
+    }
+    // Enable SQLite FTS5 full-text index for fast lexical pre-filtering
+    try {
+      this.db.exec(
+        `CREATE VIRTUAL TABLE IF NOT EXISTS wai_chunks_fts USING fts5(chunk_id UNINDEXED, doc_name, content, tokenize='unicode61')`,
+      )
+      this.hasSqliteFts5 = true
+    } catch {
+      this.hasSqliteFts5 = false
     }
   }
 
@@ -183,20 +416,68 @@ class SqliteAdapter implements WaiDatabase {
     return { changes: Number(info.changes || 0) }
   }
 
+  async advisoryLock(_lockKey: string): Promise<void> {
+    // SQLite BEGIN IMMEDIATE serializes writers atomically
+  }
+
+  async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+    const runTx = async (): Promise<T> => {
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        const res = await fn(this)
+        this.db.exec('COMMIT')
+        return res
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK')
+        } catch {}
+        throw err
+      }
+    }
+    const next = this.txChain.then(runTx, runTx)
+    this.txChain = next.catch(() => {})
+    return next
+  }
+
   async close() {
     this.db.close()
+  }
+}
+
+class PostgresTxExecutor implements SqlExecutor {
+  constructor(private client: PoolClient) {}
+
+  async query<T extends SqlRow = SqlRow>(sql: string, params: unknown[] = []): Promise<T[]> {
+    const res = await this.client.query(convertPlaceholdersToPg(sql), params)
+    return res.rows as T[]
+  }
+
+  async get<T extends SqlRow = SqlRow>(sql: string, params: unknown[] = []): Promise<T | undefined> {
+    const rows = await this.query<T>(sql, params)
+    return rows[0]
+  }
+
+  async run(sql: string, params: unknown[] = []): Promise<{ changes: number }> {
+    const res = await this.client.query(convertPlaceholdersToPg(sql), params)
+    return { changes: Number(res.rowCount || 0) }
+  }
+
+  async advisoryLock(lockKey: string): Promise<void> {
+    await this.client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [lockKey])
   }
 }
 
 class PostgresAdapter implements WaiDatabase {
   readonly dialect: DbDialect = 'postgres'
   readonly label = 'PostgreSQL'
+  readonly hasSqliteFts5 = false
+  hasPgVector = false
   private pool: Pool
 
   constructor(connectionString: string) {
     this.pool = new Pool({
       connectionString,
-      max: 16,
+      max: 20,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 5000,
     })
@@ -205,6 +486,34 @@ class PostgresAdapter implements WaiDatabase {
   async init() {
     for (const stmt of SCHEMA_STATEMENTS) {
       await this.pool.query(stmt)
+    }
+    for (const alter of SAFE_ALTER_MIGRATIONS) {
+      try {
+        await this.pool.query(alter)
+      } catch {
+        // column already exists
+      }
+    }
+    // Full-Text Search GIN Index
+    try {
+      await this.pool.query(
+        `ALTER TABLE wai_chunks ADD COLUMN IF NOT EXISTS tsv tsvector GENERATED ALWAYS AS (to_tsvector('simple', coalesce(content, ''))) STORED`,
+      )
+      await this.pool.query(`CREATE INDEX IF NOT EXISTS idx_wai_chunks_tsv ON wai_chunks USING GIN (tsv)`)
+    } catch {
+      // ignore if older PG version without generated column
+    }
+    // Optional pgvector + HNSW index
+    try {
+      await this.pool.query(`CREATE EXTENSION IF NOT EXISTS vector`)
+      const dims = Math.max(64, Number(process.env.WAI_VECTOR_DIM) || 1024)
+      await this.pool.query(`ALTER TABLE wai_chunks ADD COLUMN IF NOT EXISTS embedding_vec vector(${dims})`)
+      await this.pool.query(
+        `CREATE INDEX IF NOT EXISTS idx_wai_chunks_hnsw ON wai_chunks USING hnsw (embedding_vec vector_cosine_ops) WITH (m = 16, ef_construction = 64)`,
+      )
+      this.hasPgVector = true
+    } catch {
+      this.hasPgVector = false
     }
   }
 
@@ -221,6 +530,27 @@ class PostgresAdapter implements WaiDatabase {
   async run(sql: string, params: unknown[] = []): Promise<{ changes: number }> {
     const res = await this.pool.query(convertPlaceholdersToPg(sql), params)
     return { changes: Number(res.rowCount || 0) }
+  }
+
+  async advisoryLock(lockKey: string): Promise<void> {
+    await this.pool.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [lockKey])
+  }
+
+  async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect()
+    try {
+      await client.query('BEGIN')
+      const res = await fn(new PostgresTxExecutor(client))
+      await client.query('COMMIT')
+      return res
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK')
+      } catch {}
+      throw err
+    } finally {
+      client.release()
+    }
   }
 
   async close() {

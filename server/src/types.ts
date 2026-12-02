@@ -8,6 +8,7 @@ export type ClearanceLevel = 1 | 2 | 3 | 4
 export type ChunkMode = 'standard' | 'acl'
 export type DocVisibility = 'private' | 'department' | 'shared' | 'public'
 export type SharedPermissionLevel = 'ai_cite_only' | 'read_only' | 'read_download'
+export type ExecutionMode = 'auto' | 'direct' | 'standard_rag' | 'agentic_rag'
 
 export interface Department {
   id: string
@@ -94,6 +95,7 @@ export interface KnowledgeChunkRecord {
 export interface KnowledgeDocRecord {
   id: string
   kbId: string
+  folderPath: string
   name: string
   origin: 'local' | 'cloud'
   platform: string
@@ -155,15 +157,230 @@ export interface GgufFileInfo {
   modifiedAt: string
 }
 
+// ==================== Unified Model Registry ====================
+
+export interface ModelCapabilities {
+  chat: boolean
+  functionCalling: boolean
+  structuredOutput: boolean
+  thinking: boolean
+  vision: boolean
+  contextWindow: number
+  verified: boolean
+  online: boolean
+  probedAt?: string
+  ttftMs?: number
+  error?: string
+}
+
 export interface ModelConfigRecord {
   id: string
   name: string
   type: 'Chat' | 'Embedding' | 'Rerank' | 'VLM'
   source: 'llama.cpp' | 'Ollama' | 'OpenAI 兼容'
   endpoint: string
+  modelId: string
   apiKey?: string
-  ctxSize?: number
+  apiKeyEnc?: string
+  apiKeyMasked?: string
+  isExternal: boolean
+  ctxSize: number
+  capabilities: ModelCapabilities
   isDefault: boolean
+  createdAt: string
+  updatedAt?: string
+}
+
+// ==================== Unified Agents, Skills & MCP ====================
+
+export type AgentVisibility = 'private' | 'department'
+
+export interface AgentConfigRecord {
+  id: string
+  name: string
+  icon: string
+  description: string
+  systemPrompt: string
+  primaryModelId: string
+  visibility: AgentVisibility
+  ownerId: string
+  ownerName: string
+  ownerDeptId: string
+  ragEnabled: boolean
+  agenticRagEnabled: boolean
+  kbIds: string[]
+  includeSharedSpace: boolean
+  memoryEnabled: boolean
+  skillIds: string[]
+  mcpToolIds: string[]
+  maxTurns: number
+  isDefault: boolean
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SkillRecord {
+  id: string
+  name: string
+  version: string
+  description: string
+  triggerHints: string[]
+  markdownBody: string
+  requiredTools: string[]
+  hasScripts: boolean
+  scriptFiles: string[]
+  scriptApproved: boolean
+  scriptApprovedBy?: string
+  enabled: boolean
+  createdBy: string
+  createdAt: string
+  updatedAt: string
+}
+
+export type McpTransportType = 'stdio' | 'streamable_http'
+export type ToolRiskLevel = 'read' | 'write' | 'egress' | 'high_risk'
+
+export interface McpServerRecord {
+  id: string
+  name: string
+  transport: McpTransportType
+  command?: string
+  args?: string[]
+  endpoint?: string
+  envEnc?: string
+  envKeys?: string[]
+  authEnc?: string
+  authMasked?: string
+  status: 'online' | 'offline' | 'error'
+  lastError?: string
+  lastConnectedAt?: string
+  enabled: boolean
+  createdBy: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface McpToolRecord {
+  id: string
+  serverId: string
+  serverName: string
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+  riskLevel: ToolRiskLevel
+  requireApproval: boolean
+  enabled: boolean
+}
+
+// ==================== Persistent Sessions, Attachments, Pinned Facts & Runs ====================
+
+export interface SessionRecord {
+  id: string
+  ownerUserId: string
+  agentId: string
+  title: string
+  compactedSummary: string
+  lastPrefixFingerprint: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface MessageRecord {
+  id: string
+  sessionId: string
+  role: 'user' | 'assistant' | 'compaction'
+  content: string
+  thinking?: string
+  steps?: Array<{ label: string; detail: string; toolName?: string; status?: string; durationMs?: number; sanitizedArgs?: Record<string, unknown> }>
+  citations?: Array<Record<string, unknown>>
+  attachments?: Array<{ id: string; filename: string; mimeType: string; sizeBytes: number }>
+  meta?: Record<string, unknown>
+  archived: boolean
+  createdAt: string
+}
+
+export interface MessageArchiveRecord {
+  id: string
+  sessionId: string
+  ownerUserId: string
+  batchLabel: string
+  messageCount: number
+  summaryText: string
+  rawMessages: Array<{ role: string; content: string; createdAt: string }>
+  createdAt: string
+}
+
+export interface PinnedFactRecord {
+  id: string
+  sessionId: string
+  ownerUserId: string
+  content: string
+  sourceDocIds: string[]
+  createdAt: string
+}
+
+export interface AttachmentRecord {
+  id: string
+  sessionId?: string
+  ownerUserId: string
+  ownerDeptId: string
+  filename: string
+  mimeType: string
+  sizeBytes: number
+  storagePath: string
+  parsedText: string
+  tokenCount: number
+  sha256: string
+  createdAt: string
+}
+
+export type AgentRunStatus =
+  | 'running'
+  | 'waiting_approval'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'timed_out'
+
+export interface AgentRunRecord {
+  id: string
+  sessionId: string
+  ownerUserId: string
+  agentId: string
+  primaryModelId: string
+  mode: ExecutionMode
+  status: AgentRunStatus
+  turns: number
+  toolCalls: number
+  ttftMs?: number
+  totalMs?: number
+  promptTokens?: number
+  cachedTokens?: number
+  cacheHitRate?: number | null
+  cacheSource?: string
+  degradedReason?: string
+  error?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ToolApprovalRecord {
+  id: string
+  runId: string
+  sessionId: string
+  ownerUserId: string
+  agentId: string
+  toolId: string
+  toolName: string
+  serverName: string
+  riskLevel: ToolRiskLevel
+  sanitizedArgs: Record<string, unknown>
+  rawArgsEnc: string
+  resumeStateJson: string
+  status: 'waiting_approval' | 'approved' | 'rejected'
+  resolvedBy?: string
+  resolvedAt?: string
   createdAt: string
 }
 
@@ -223,6 +440,7 @@ export interface CloudConnectorConfig {
   endpoint?: string
   targetRef?: string
   token?: string
+  tokenEnc?: string
   tokenMasked?: string
   defaultDeptId: string
   defaultSecurityLevel: ClearanceLevel
@@ -257,6 +475,12 @@ export interface JobRecord {
   maxAttempts: number
   progress: number
   createdBy: string
+  ownerUserId: string
+  ownerDeptId: string
+  workerId?: string
+  leaseExpiresAt?: string
+  nextRunAt?: string
+  contentSha256?: string
   createdAt: string
   startedAt?: string
   finishedAt?: string
@@ -271,4 +495,11 @@ export interface AuditLogEntry {
   target: string
   detail: string
   createdAt: string
+}
+
+export interface QueryScopeSelection {
+  includeSharedSpace?: boolean
+  kbIds?: string[]
+  folderPaths?: string[]
+  docIds?: string[]
 }

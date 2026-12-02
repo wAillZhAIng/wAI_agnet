@@ -4,27 +4,34 @@ import {
   getStoredAuthToken,
   setAuthHeadersState,
   waiApi,
-  type BreakerSnapshot,
+  type AgentConfigRecord,
   type CloudConnector,
   type ContextPolicyConfig,
   type Department,
   type GgufFileInfo,
-  type JobRecord,
   type KnowledgeDocument,
   type LlamaInstance,
   type LongTermMemoryPolicy,
   type LongTermMemoryState,
+  type McpServerRecord,
+  type McpToolRecord,
   type MemoryItem,
+  type MessageArchiveRecord,
   type ModelConfigRecord,
   type ParserEngineRecord,
+  type PendingApproval,
+  type PinnedFactRecord,
   type ReasoningEffort,
+  type ScopeOptionsResponse,
+  type SkillRecord,
   type StorageBackendRecord,
+  type UploadedAttachment,
   type WaiGeneralConfig,
   type WaiSystemStatus,
   type WaiUser,
 } from '@/api/wai'
 
-export type MainView = 'chat' | 'kb' | 'settings'
+export type MainView = 'chat' | 'kb' | 'agents' | 'settings'
 export type SettingsTab =
   | 'rbac'
   | 'memory'
@@ -34,6 +41,7 @@ export type SettingsTab =
   | 'ollama'
   | 'parser'
   | 'storage'
+  | 'telemetry'
 
 export interface ChatCitation {
   idx: number
@@ -42,9 +50,6 @@ export interface ChatCitation {
   source: string
   page: string
   snippet: string
-  vectorScore?: number
-  bm25Score?: number
-  rerankScore?: number
   isCrossDeptShare?: boolean
   dlpNotice?: string
 }
@@ -54,15 +59,11 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | 'compaction'
   text: string
   thinking?: string
-  steps?: Array<{ label: string; detail: string }>
+  steps?: Array<{ label: string; detail: string; toolName?: string; status?: string; sanitizedArgs?: Record<string, unknown> }>
   citations?: ChatCitation[]
-  meta?: {
-    model?: string
-    retrievalEngine?: string
-    rerankEngine?: string
-    promptPrefixFingerprint?: string
-    tokenScale?: number
-  }
+  attachments?: UploadedAttachment[]
+  degradedReason?: string
+  pendingApproval?: PendingApproval
   compactionMeta?: {
     compactedCount: number
     tokensBefore: number
@@ -75,11 +76,15 @@ export interface ChatMessage {
 
 export interface ChatSession {
   id: string
+  agentId: string
   title: string
   updatedAt: string
   compactedSummary: string
   lastPrefixFingerprint: string
+  persisted: boolean
   messages: ChatMessage[]
+  pinnedFacts: PinnedFactRecord[]
+  archives: MessageArchiveRecord[]
 }
 
 export interface WaiKbItem {
@@ -98,7 +103,7 @@ export const useWaiStore = defineStore('wai', () => {
   const isImpersonating = ref(false)
   const switchableUsers = ref<WaiUser[]>([])
 
-  // RBAC, Knowledge & Shared Space State
+  // RBAC, Knowledge, Shared Space & @ Scope Options
   const departments = ref<Department[]>([])
   const users = ref<WaiUser[]>([])
   const documents = ref<KnowledgeDocument[]>([])
@@ -106,8 +111,17 @@ export const useWaiStore = defineStore('wai', () => {
     sharedWithMe: [],
     sharedByUs: [],
   })
+  const scopeOptions = ref<ScopeOptionsResponse>({ sharedDocs: [], folders: [], files: [] })
 
-  // UI Navigation State (Pure 3-Module Knowledge Workspace)
+  // Unified Agents, Skills, MCP & Approvals
+  const agents = ref<AgentConfigRecord[]>([])
+  const activeAgentId = ref<string>('agent-default')
+  const skills = ref<SkillRecord[]>([])
+  const mcpServers = ref<McpServerRecord[]>([])
+  const mcpTools = ref<McpToolRecord[]>([])
+  const pendingApprovals = ref<PendingApproval[]>([])
+
+  // UI Navigation State (Unified 4-Module Workspace)
   const currentView = ref<MainView>('chat')
   const settingsTab = ref<SettingsTab>('rbac')
   const darkMode = ref<boolean>(localStorage.getItem('wai-theme') === 'dark')
@@ -117,15 +131,13 @@ export const useWaiStore = defineStore('wai', () => {
   const systemStatus = ref<WaiSystemStatus>({
     ok: true,
     brandName: 'wAi',
-    version: '2.0.0-standalone',
+    version: '2.1.0-unified',
     dbDialect: 'sqlite',
     dbLabel: 'SQLite (WAL)',
     llamaBin: { found: false, binary: 'llama-server' },
     runningLlamaCount: 0,
     totalLlamaCount: 0,
     tokenScale: 1,
-    breakers: [],
-    jobSummary: { queued: 0, running: 0, completed: 0, dead: 0 },
   })
 
   const generalConfig = ref<WaiGeneralConfig>({
@@ -133,9 +145,9 @@ export const useWaiStore = defineStore('wai', () => {
     llamaServerBin: 'llama-server',
     ggufDirs: ['./models/gguf'],
     ollamaBaseUrl: 'http://127.0.0.1:11434',
-    defaultChatModelId: '',
-    defaultEmbeddingModelId: '',
-    defaultRerankModelId: '',
+    defaultChatModelId: 'm-local-chat',
+    defaultEmbeddingModelId: 'm-local-embed',
+    defaultRerankModelId: 'm-local-rerank',
     defaultVlmModelId: '',
   })
 
@@ -161,17 +173,28 @@ export const useWaiStore = defineStore('wai', () => {
 
   const sessions = ref<ChatSession[]>([
     {
-      id: 'sess-1',
-      title: 'wAi 混合检索与 ACL 问答',
-      updatedAt: '今天',
+      id: 'local-new',
+      agentId: 'agent-default',
+      title: '新对话',
+      updatedAt: '刚刚',
       compactedSummary: '',
       lastPrefixFingerprint: '',
+      persisted: false,
       messages: [],
+      pinnedFacts: [],
+      archives: [],
     },
   ])
-  const activeSessionId = ref<string>('sess-1')
+  const activeSessionId = ref<string>('local-new')
   const activeSession = computed(
     () => sessions.value.find((s) => s.id === activeSessionId.value) || sessions.value[0],
+  )
+
+  const activeAgent = computed(
+    () =>
+      agents.value.find((a) => a.id === activeAgentId.value) ||
+      agents.value.find((a) => a.isDefault) ||
+      agents.value[0],
   )
 
   const llamaInstances = ref<LlamaInstance[]>([])
@@ -187,28 +210,11 @@ export const useWaiStore = defineStore('wai', () => {
   const localParsers = ref<ParserEngineRecord[]>([])
   const storages = ref<StorageBackendRecord[]>([])
   const cloudConnectors = ref<CloudConnector[]>([])
-  const jobs = ref<JobRecord[]>([])
-  const breakers = ref<BreakerSnapshot[]>([])
 
   const kbs = ref<WaiKbItem[]>([
-    {
-      id: 'kb-1',
-      name: '核心业务与架构文档库',
-      type: '文档库',
-      desc: '支持普通 Chunk 与 ACL 权限切片双模式，按部门与密级硬过滤 + 向量混合检索',
-    },
-    {
-      id: 'kb-2',
-      name: '研发技术 Wiki',
-      type: 'Wiki',
-      desc: '对接 GitHub、GitLab、语雀、Confluence 与内部技术文档',
-    },
-    {
-      id: 'kb-3',
-      name: '公开指南与 FAQ 库',
-      type: 'FAQ',
-      desc: '全员公开的员工手册与高频标准问答',
-    },
+    { id: 'kb-1', name: '核心业务与架构文档库', type: '文档库', desc: '支持普通 Chunk 与 ACL 权限切片双模式' },
+    { id: 'kb-2', name: '研发技术 Wiki', type: 'Wiki', desc: '对接 GitHub、GitLab、语雀、Confluence 与内部技术文档' },
+    { id: 'kb-3', name: '公开指南与 FAQ 库', type: 'FAQ', desc: '全员公开的员工手册与高频标准问答' },
   ])
 
   const isSuperAdmin = computed(() => realUser.value?.role === 'super_admin')
@@ -281,14 +287,10 @@ export const useWaiStore = defineStore('wai', () => {
     switchableUsers.value = res.switchableUsers || []
     authenticated.value = true
     await refreshAll()
-    showToast(`欢迎回来，${res.effectiveUser.displayName} (L${res.effectiveUser.clearanceLevel})`)
+    showToast(`欢迎回来，${res.effectiveUser.displayName}`)
   }
 
-  async function completeInviteRegistration(data: {
-    token?: string
-    realUser: WaiUser
-    effectiveUser: WaiUser
-  }) {
+  async function completeInviteRegistration(data: { token?: string; realUser: WaiUser; effectiveUser: WaiUser }) {
     setAuthHeadersState(data.token || '', '')
     realUser.value = data.realUser
     effectiveUser.value = data.effectiveUser
@@ -296,7 +298,7 @@ export const useWaiStore = defineStore('wai', () => {
     switchableUsers.value = [data.effectiveUser]
     authenticated.value = true
     await refreshAll()
-    showToast(`注册成功！已自动加入「${deptName(data.effectiveUser.primaryDeptId)}」 (L${data.effectiveUser.clearanceLevel})`)
+    showToast(`注册成功，已加入「${deptName(data.effectiveUser.primaryDeptId)}」`)
   }
 
   function logout() {
@@ -320,17 +322,8 @@ export const useWaiStore = defineStore('wai', () => {
     isImpersonating.value = me.isImpersonating
     switchableUsers.value = me.switchableUsers || []
     await refreshAuthorizedData()
-    sessions.value = [
-      {
-        id: `sess-${Date.now()}`,
-        title: `${effectiveUser.value.displayName} 的对话`,
-        updatedAt: '刚刚',
-        compactedSummary: '',
-        lastPrefixFingerprint: '',
-        messages: [],
-      },
-    ]
-    activeSessionId.value = sessions.value[0].id
+    await refreshAgentsAndTools()
+    await loadSessionsFromServer()
     showToast(
       isImpersonating.value
         ? `已切换至「${effectiveUser.value.displayName} · ${deptName(effectiveUser.value.primaryDeptId)} · L${effectiveUser.value.clearanceLevel}」视角`
@@ -339,58 +332,158 @@ export const useWaiStore = defineStore('wai', () => {
   }
 
   async function refreshAuthorizedData() {
-    const [deptRes, userRes, docRes, sharedRes, memRes] = await Promise.all([
+    const [deptRes, userRes, docRes, sharedRes, scopeRes, memRes, apprRes] = await Promise.all([
       waiApi.listDepartments(),
       waiApi.listUsers(),
       waiApi.listDocuments(),
       waiApi.getSharedSpace(),
+      waiApi.getScopeOptions(),
       waiApi.getMemory(),
+      waiApi.listApprovals(),
     ])
     departments.value = deptRes.departments
     users.value = userRes.users
     documents.value = docRes.documents
     sharedSpace.value = sharedRes
-    longTermMemory.value = {
-      ...memRes.policy,
-      activeCount: memRes.activeCount,
-      items: memRes.items,
+    scopeOptions.value = scopeRes
+    longTermMemory.value = { ...memRes.policy, activeCount: memRes.activeCount, items: memRes.items }
+    pendingApprovals.value = apprRes.approvals
+  }
+
+  async function refreshAgentsAndTools() {
+    const [agRes, skRes, mcpRes, modRes] = await Promise.all([
+      waiApi.listAgents(),
+      waiApi.listSkills(),
+      waiApi.listMcp(),
+      waiApi.listModels(),
+    ])
+    agents.value = agRes.agents
+    skills.value = skRes.skills
+    mcpServers.value = mcpRes.servers
+    mcpTools.value = mcpRes.tools
+    models.value = modRes.models
+    if (agents.value.length && !agents.value.some((a) => a.id === activeAgentId.value)) {
+      activeAgentId.value = (agents.value.find((a) => a.isDefault) || agents.value[0]).id
     }
   }
 
-  async function refreshJobsAndHealth() {
-    const [statusRes, jobsRes] = await Promise.all([waiApi.getStatus(), waiApi.listJobs(50)])
-    systemStatus.value = statusRes
-    jobs.value = jobsRes.jobs
-    breakers.value = jobsRes.breakers
+  async function loadSessionsFromServer() {
+    try {
+      const res = await waiApi.listSessions()
+      const loaded: ChatSession[] = res.sessions.map((s) => ({
+        id: s.id,
+        agentId: s.agentId || activeAgentId.value,
+        title: s.title,
+        updatedAt: s.updatedAt,
+        compactedSummary: s.compactedSummary || '',
+        lastPrefixFingerprint: s.lastPrefixFingerprint || '',
+        persisted: true,
+        messages: [],
+        pinnedFacts: [],
+        archives: [],
+      }))
+      // Always start on a clean blank session if desired, keeping persisted sessions below
+      sessions.value = [
+        {
+          id: `local-${Date.now()}`,
+          agentId: activeAgentId.value,
+          title: '新对话',
+          updatedAt: '刚刚',
+          compactedSummary: '',
+          lastPrefixFingerprint: '',
+          persisted: false,
+          messages: [],
+          pinnedFacts: [],
+          archives: [],
+        },
+        ...loaded,
+      ]
+      activeSessionId.value = sessions.value[0].id
+    } catch {}
+  }
+
+  async function selectSession(id: string) {
+    activeSessionId.value = id
+    currentView.value = 'chat'
+    const target = sessions.value.find((s) => s.id === id)
+    if (target && target.persisted && target.messages.length === 0) {
+      try {
+        const detail = await waiApi.getSessionDetail(id)
+        target.agentId = detail.session.agentId || target.agentId
+        if (agents.value.some((a) => a.id === target.agentId)) {
+          activeAgentId.value = target.agentId
+        }
+        target.compactedSummary = detail.session.compactedSummary || ''
+        target.pinnedFacts = detail.pinnedFacts || []
+        target.archives = detail.archives || []
+        target.messages = (detail.messages || []).map((m: any) => ({
+          id: m.id,
+          role: m.role,
+          text: m.content,
+          thinking: m.thinking,
+          steps: m.steps,
+          attachments: m.attachments,
+          degradedReason: m.meta?.degradedReason,
+          pendingApproval: m.meta?.pendingApproval,
+          citations: (m.citations || []).map((c: any, idx: number) => ({
+            idx: idx + 1,
+            docId: c.docId,
+            title: c.docName || c.title,
+            source: c.sourceLabel || c.source || '',
+            page: c.page || '',
+            snippet: c.snippet || '',
+            isCrossDeptShare: c.isCrossDeptShare,
+            dlpNotice: c.dlpNotice,
+          })),
+        }))
+      } catch {}
+    } else if (target && agents.value.some((a) => a.id === target.agentId)) {
+      activeAgentId.value = target.agentId
+    }
+  }
+
+  function createSession(agentId?: string) {
+    const id = `local-${Date.now()}`
+    const targetAgent = agentId || activeAgentId.value
+    if (agentId) activeAgentId.value = agentId
+    sessions.value.unshift({
+      id,
+      agentId: targetAgent,
+      title: '新对话',
+      updatedAt: '刚刚',
+      compactedSummary: '',
+      lastPrefixFingerprint: '',
+      persisted: false,
+      messages: [],
+      pinnedFacts: [],
+      archives: [],
+    })
+    activeSessionId.value = id
+    currentView.value = 'chat'
   }
 
   async function refreshAll() {
     applyTheme()
     if (!authenticated.value) return
     try {
-      const [statusRes, ctxRes, modelsRes, parsersRes, storagesRes, ccRes, jobsRes] = await Promise.all([
+      const [statusRes, ctxRes, parsersRes, storagesRes, ccRes] = await Promise.all([
         waiApi.getStatus(),
         waiApi.getContextPolicy(),
-        waiApi.listModels(),
         waiApi.listParsers(),
         waiApi.listStorages(),
         waiApi.listCloudConnectors(),
-        waiApi.listJobs(40),
       ])
       systemStatus.value = statusRes
       contextPolicy.value = ctxRes.policy
-      models.value = modelsRes.models
       localParsers.value = parsersRes.parsers
       storages.value = storagesRes.storages
       cloudConnectors.value = ccRes.connectors
-      jobs.value = jobsRes.jobs
-      breakers.value = jobsRes.breakers
       generalConfig.value.brandName = statusRes.brandName || 'wAi'
       document.title = `${generalConfig.value.brandName} — 知识库工作台`
 
-      await refreshAuthorizedData()
+      await Promise.all([refreshAuthorizedData(), refreshAgentsAndTools()])
+      await loadSessionsFromServer()
 
-      // Super-Admin protected infrastructure endpoints
       if (isSuperAdmin.value) {
         const [cfgRes, llamaRes, ggufRes] = await Promise.all([
           waiApi.getConfig(),
@@ -403,9 +496,7 @@ export const useWaiStore = defineStore('wai', () => {
         ggufFiles.value = ggufRes.files
         document.title = `${generalConfig.value.brandName} — 知识库工作台`
       }
-    } catch {
-      // ignore transient startup errors
-    }
+    } catch {}
   }
 
   async function saveGeneralConfig(patch: Partial<WaiGeneralConfig>) {
@@ -419,11 +510,7 @@ export const useWaiStore = defineStore('wai', () => {
   async function saveLongTermMemory(patch: Partial<LongTermMemoryPolicy>) {
     const res = await waiApi.updateMemory(patch)
     longTermMemory.value = { ...longTermMemory.value, ...res.policy }
-    if (typeof patch.enabled === 'boolean') {
-      showToast(patch.enabled ? '长期记忆已开启：仅注入已校验来源记忆' : '长期记忆已关闭：各会话严格隔离')
-    } else {
-      showToast('长期记忆策略已保存')
-    }
+    showToast('长期记忆策略已保存')
   }
 
   async function addMemoryItem(payload: {
@@ -437,7 +524,7 @@ export const useWaiStore = defineStore('wai', () => {
     await waiApi.addMemoryItem(payload)
     const memRes = await waiApi.getMemory()
     longTermMemory.value = { ...memRes.policy, activeCount: memRes.activeCount, items: memRes.items }
-    showToast('已沉淀至个人长期记忆（已记录来源追踪）')
+    showToast('已沉淀至个人长期记忆')
   }
 
   async function deleteMemoryItem(id: string) {
@@ -450,7 +537,7 @@ export const useWaiStore = defineStore('wai', () => {
   async function saveContextPolicy(patch: Partial<ContextPolicyConfig>) {
     const res = await waiApi.updateContextPolicy(patch)
     contextPolicy.value = res.policy
-    showToast('上下文压缩策略已更新')
+    showToast('上下文策略已更新')
   }
 
   function setReasoningEffort(val: ReasoningEffort) {
@@ -458,29 +545,8 @@ export const useWaiStore = defineStore('wai', () => {
     localStorage.setItem('wai-reasoning-effort', val)
   }
 
-  function createSession() {
-    const id = `sess-${Date.now()}`
-    sessions.value.unshift({
-      id,
-      title: '新对话',
-      updatedAt: '刚刚',
-      compactedSummary: '',
-      lastPrefixFingerprint: '',
-      messages: [],
-    })
-    activeSessionId.value = id
-    currentView.value = 'chat'
-  }
-
-  function selectSession(id: string) {
-    activeSessionId.value = id
-    currentView.value = 'chat'
-  }
-
   async function refreshLlamaAndStatus() {
-    const statusRes = await waiApi.getStatus()
-    systemStatus.value = statusRes
-    breakers.value = statusRes.breakers
+    systemStatus.value = await waiApi.getStatus()
     if (isSuperAdmin.value) {
       const [llamaRes, ggufRes, modelsRes] = await Promise.all([
         waiApi.listLlamaInstances(),
@@ -511,6 +577,14 @@ export const useWaiStore = defineStore('wai', () => {
     users,
     documents,
     sharedSpace,
+    scopeOptions,
+    agents,
+    activeAgentId,
+    activeAgent,
+    skills,
+    mcpServers,
+    mcpTools,
+    pendingApprovals,
     currentView,
     settingsTab,
     darkMode,
@@ -532,8 +606,6 @@ export const useWaiStore = defineStore('wai', () => {
     models,
     localParsers,
     storages,
-    jobs,
-    breakers,
     runningLlamaChat,
     deptName,
     roleLabel,
@@ -545,7 +617,8 @@ export const useWaiStore = defineStore('wai', () => {
     logout,
     switchPerspective,
     refreshAuthorizedData,
-    refreshJobsAndHealth,
+    refreshAgentsAndTools,
+    loadSessionsFromServer,
     refreshAll,
     refreshLlamaAndStatus,
     refreshOllama,

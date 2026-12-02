@@ -40,6 +40,7 @@
         <OllamaTab v-else-if="store.settingsTab === 'ollama'" />
         <ParserTab v-else-if="store.settingsTab === 'parser'" />
         <StorageTab v-else-if="store.settingsTab === 'storage'" />
+        <TelemetryTab v-else-if="store.settingsTab === 'telemetry' && store.isSuperAdmin" />
         <GeneralTab v-else />
       </div>
     </div>
@@ -57,6 +58,7 @@ import OllamaTab from './OllamaTab.vue'
 import ParserTab from './ParserTab.vue'
 import RbacSettingsTab from './RbacSettingsTab.vue'
 import StorageTab from './StorageTab.vue'
+import TelemetryTab from './TelemetryTab.vue'
 
 const store = useWaiStore()
 
@@ -86,6 +88,9 @@ const navGroups = computed<Array<{ label: string; items: Array<{ key: SettingsTa
     items: [
       { key: 'parser', label: '解析与云端同步', tag: '本地+云' },
       { key: 'storage', label: '存储能力' },
+      ...(store.isSuperAdmin
+        ? [{ key: 'telemetry' as SettingsTab, label: '系统监控与评测', tag: '运维' }]
+        : []),
     ],
   },
 ])

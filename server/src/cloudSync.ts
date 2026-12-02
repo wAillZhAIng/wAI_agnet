@@ -251,6 +251,7 @@ export async function executeCloudSyncJob(
     const doc: KnowledgeDocRecord = {
       id: docId,
       kbId: 'kb-1',
+      folderPath: conn.name,
       name: item.title,
       origin: 'cloud',
       platform: conn.name,
@@ -279,7 +280,7 @@ export async function executeCloudSyncJob(
     }))
 
     await repo.upsertDocument(doc)
-    await repo.replaceDocumentChunks(docId, chunks)
+    await repo.replaceDocumentChunks(docId, doc.name, chunks)
     importedChunks += chunks.length
   }
 

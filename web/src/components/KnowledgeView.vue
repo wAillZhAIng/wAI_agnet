@@ -110,7 +110,10 @@
                       ✕ 入库失败
                     </span>
                   </div>
-                  <div class="text-[11px] text-slate-400 mt-0.5">{{ d.chunkCount }} 切片 · 上传者 {{ d.ownerName }}</div>
+                  <div class="text-[11px] text-slate-400 mt-0.5">
+                    <span v-if="d.folderPath && d.folderPath !== '/'" class="font-mono text-indigo-500/80 mr-1.5">{{ d.folderPath }}</span>
+                    <span>{{ d.chunkCount }} 切片 · 上传者 {{ d.ownerName }}</span>
+                  </div>
                 </td>
                 <td class="py-3 px-4">
                   <span
@@ -325,7 +328,7 @@
             </button>
           </div>
 
-          <div class="grid sm:grid-cols-2 gap-3">
+          <div class="grid sm:grid-cols-3 gap-3">
             <div class="space-y-1">
               <label class="font-medium">文档名称 / 文件名</label>
               <input v-model="importForm.name" placeholder="例如：Q4 研发架构评审.pdf" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
@@ -335,6 +338,10 @@
               <select v-model="importForm.kbId" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
                 <option v-for="kb in store.kbs" :key="kb.id" :value="kb.id">{{ kb.name }}</option>
               </select>
+            </div>
+            <div class="space-y-1">
+              <label class="font-medium">文件夹路径（可选，便于对话 @ 按文件夹检索）</label>
+              <input v-model="importForm.folderPath" placeholder="例如：/架构评审" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono" />
             </div>
           </div>
 
@@ -618,6 +625,7 @@ const importForm = reactive({
   origin: 'local' as 'local' | 'cloud',
   name: '',
   kbId: 'kb-1',
+  folderPath: '/',
   chunkMode: 'acl' as ChunkMode,
   ownerDeptId: 'dept-rd',
   securityLevel: 2 as ClearanceLevel,
@@ -678,9 +686,9 @@ async function submitImport() {
     })
     importOpen.value = false
     importForm.name = ''
+    importForm.folderPath = '/'
     importForm.sampleContent = ''
     await store.refreshAuthorizedData()
-    await store.refreshJobsAndHealth()
     store.showToast(
       res.deduplicated
         ? `已幂等复用已有入库任务 (${res.job.id})`
@@ -689,7 +697,6 @@ async function submitImport() {
     // Refresh after async worker completes embedding
     window.setTimeout(() => {
       void store.refreshAuthorizedData()
-      void store.refreshJobsAndHealth()
     }, 900)
   } catch (err: any) {
     store.showToast(err?.message || '导入失败')

@@ -22,10 +22,6 @@ interface BreakerInternal {
   totalRejected: number
 }
 
-/**
- * Production Three-State Circuit Breaker Registry (CLOSED / OPEN / HALF_OPEN).
- * Protects upstream LLM, Embedding, Rerank, and Cloud Connector calls from cascading timeouts.
- */
 class CircuitBreakerRegistry {
   private breakers = new Map<string, BreakerInternal>()
 
@@ -100,9 +96,6 @@ class CircuitBreakerRegistry {
 
 export const circuitBreakers = new CircuitBreakerRegistry()
 
-/**
- * Exponential Backoff + Full Jitter Retry for idempotent/transient upstream failures.
- */
 export async function withRetry<T>(
   fn: (attempt: number) => Promise<T>,
   opts?: {
@@ -119,7 +112,7 @@ export async function withRetry<T>(
     opts?.shouldRetry ??
     ((err: any) => {
       const msg = String(err?.message || err || '')
-      if (/熔断保护|HTTP 400|HTTP 401|HTTP 403|HTTP 404/.test(msg)) return false
+      if (/熔断保护|HTTP 400|HTTP 401|HTTP 403|HTTP 404|AbortError|已取消/.test(msg)) return false
       return true
     })
 
@@ -140,26 +133,59 @@ export async function withRetry<T>(
   throw lastErr
 }
 
+interface Waiter {
+  resolve: () => void
+  reject: (err: Error) => void
+  timer?: NodeJS.Timeout
+}
+
 /**
- * Per-key concurrency governor (semaphore) preventing heavy ingestion or embedding bursts
- * from starving interactive chat requests.
+ * Bounded Concurrency Governor (Semaphore with max queue depth + acquire timeout).
+ * Prevents unbounded backpressure and protects interactive chat latency from background spikes.
  */
 class ConcurrencyGovernor {
   private active = new Map<string, number>()
-  private queues = new Map<string, Array<() => void>>()
+  private queues = new Map<string, Waiter[]>()
+  private rejected = new Map<string, number>()
 
-  async acquire(key: string, limit: number): Promise<() => void> {
+  async acquire(
+    key: string,
+    limit: number,
+    opts?: { maxQueueDepth?: number; timeoutMs?: number },
+  ): Promise<() => void> {
     if (limit <= 0) return () => {}
     const current = this.active.get(key) || 0
     if (current < limit) {
       this.active.set(key, current + 1)
       return () => this.release(key)
     }
-    await new Promise<void>((resolve) => {
-      const q = this.queues.get(key) || []
-      q.push(resolve)
+
+    const maxQueueDepth = opts?.maxQueueDepth ?? 32
+    const timeoutMs = opts?.timeoutMs ?? 15000
+    const q = this.queues.get(key) || []
+    if (q.length >= maxQueueDepth) {
+      this.rejected.set(key, (this.rejected.get(key) || 0) + 1)
+      const err: any = new Error(`并发队列 [${key}] 已满 (${q.length}/${maxQueueDepth})，请稍后重试`)
+      err.status = 429
+      throw err
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const waiter: Waiter = { resolve, reject }
+      if (timeoutMs > 0) {
+        waiter.timer = setTimeout(() => {
+          const idx = q.indexOf(waiter)
+          if (idx >= 0) q.splice(idx, 1)
+          this.rejected.set(key, (this.rejected.get(key) || 0) + 1)
+          const err: any = new Error(`等待并发槽位 [${key}] 超时 (${timeoutMs}ms)`)
+          err.status = 503
+          reject(err)
+        }, timeoutMs)
+      }
+      q.push(waiter)
       this.queues.set(key, q)
     })
+
     this.active.set(key, (this.active.get(key) || 0) + 1)
     return () => this.release(key)
   }
@@ -170,8 +196,19 @@ class ConcurrencyGovernor {
     const q = this.queues.get(key)
     if (q && q.length > 0) {
       const wake = q.shift()!
-      wake()
+      if (wake.timer) clearTimeout(wake.timer)
+      wake.resolve()
     }
+  }
+
+  snapshots() {
+    const keys = new Set([...this.active.keys(), ...this.queues.keys(), ...this.rejected.keys()])
+    return Array.from(keys).map((k) => ({
+      key: k,
+      active: this.active.get(k) || 0,
+      queued: (this.queues.get(k) || []).length,
+      rejected: this.rejected.get(k) || 0,
+    }))
   }
 }
 

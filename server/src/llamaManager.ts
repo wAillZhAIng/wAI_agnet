@@ -396,23 +396,34 @@ class LlamaManager {
     const type = this.mapModelType(inst.role)
     const modelId = inst.registeredModelId || `m-llama-${inst.id}`
 
-    const models = await repo.getModels()
-    const existingIdx = models.findIndex((m) => m.id === modelId)
+    const existing = await repo.findModel(modelId)
+    const models = await repo.listModels()
     const record: ModelConfigRecord = {
       id: modelId,
       name: modelName,
       type,
       source: 'llama.cpp',
       endpoint,
+      modelId: modelName,
       apiKey: inst.apiKey || '',
+      isExternal: false,
       ctxSize: inst.ctxSize,
-      isDefault: existingIdx >= 0 ? models[existingIdx].isDefault : !models.some((m) => m.type === type && m.isDefault),
-      createdAt: existingIdx >= 0 ? models[existingIdx].createdAt : new Date().toISOString(),
+      capabilities: existing?.capabilities || {
+        chat: type === 'Chat' || type === 'VLM',
+        functionCalling: false,
+        structuredOutput: false,
+        thinking: false,
+        vision: type === 'VLM',
+        contextWindow: inst.ctxSize,
+        verified: false,
+        online: runtime.status === 'running',
+      },
+      isDefault: existing ? existing.isDefault : !models.some((m) => m.type === type && m.isDefault),
+      createdAt: existing ? existing.createdAt : new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
     }
 
-    if (existingIdx >= 0) models[existingIdx] = record
-    else models.unshift(record)
-    await repo.setModels(models)
+    await repo.upsertModel(record)
 
     inst.registeredModelId = modelId
     inst.updatedAt = new Date().toISOString()

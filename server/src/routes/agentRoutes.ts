@@ -1,0 +1,1060 @@
+import crypto from 'node:crypto'
+import type { Express, NextFunction, Request, Response } from 'express'
+import multer from 'multer'
+import { cancelActiveRun, executeAgentTurn, resolveToolApprovalAndResume } from '../agent/runtime.js'
+import { saveAndParseAttachment } from '../attachments/attachmentService.js'
+import { requireSuperAdmin } from '../auth.js'
+import { db } from '../db.js'
+import { runRetrievalEvaluation, runRetrievalLoadBenchmark } from '../eval/retrievalEval.js'
+import { fetchAvailableRemoteModels, probeModelCapabilities } from '../llm/unifiedProvider.js'
+import { connectAndDiscoverMcpTools } from '../mcp/mcpManager.js'
+import { evaluateAclAccess } from '../ragEngine.js'
+import { circuitBreakers, concurrencyGovernor } from '../resilience.js'
+import { encryptSecret } from '../security/crypto.js'
+import { createSkillId, parseSkillMarkdown } from '../skills/skillLoader.js'
+import { repo } from '../store.js'
+import type { AgentConfigRecord, ExecutionMode, McpServerRecord, ModelConfigRecord, SkillRecord } from '../types.js'
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024, files: 5 },
+})
+
+const asyncHandler =
+  (fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>) =>
+  (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next)
+  }
+
+function canEditAgent(agent: AgentConfigRecord, req: Request): boolean {
+  const auth = req.waiAuth!
+  if (auth.realUser.role === 'super_admin') return true
+  return agent.ownerId === auth.effectiveUser.id
+}
+
+export function registerAgentRoutes(app: Express) {
+  // ==================== Unified Model Registry (Single Source of Truth) ====================
+  app.get(
+    '/api/wai/models',
+    asyncHandler(async (_req, res) => {
+      const models = await repo.listModels(false)
+      res.json({ models })
+    }),
+  )
+
+  app.post(
+    '/api/wai/models/discover',
+    asyncHandler(async (req, res) => {
+      const { endpoint, apiKey } = req.body || {}
+      if (!endpoint) {
+        res.status(400).json({ success: false, message: '请提供模型接口 Base URL' })
+        return
+      }
+      const ids = await fetchAvailableRemoteModels(String(endpoint), apiKey ? String(apiKey) : undefined)
+      res.json({ success: true, modelIds: ids })
+    }),
+  )
+
+  app.post(
+    '/api/wai/models',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      if (user.role === 'viewer') {
+        res.status(403).json({ success: false, message: '只读成员无权新增模型服务' })
+        return
+      }
+      const b = req.body || {}
+      const name = String(b.name || b.modelId || '').trim()
+      if (!name) {
+        res.status(400).json({ success: false, message: '模型名称不能为空' })
+        return
+      }
+      const type: ModelConfigRecord['type'] = ['Chat', 'Embedding', 'Rerank', 'VLM'].includes(b.type) ? b.type : 'Chat'
+      if ((type === 'Embedding' || type === 'Rerank') && req.waiAuth!.realUser.role !== 'super_admin') {
+        res.status(403).json({ success: false, message: 'Embedding 与 Rerank 专用模型由管理员统一配置' })
+        return
+      }
+      const source: ModelConfigRecord['source'] = ['llama.cpp', 'Ollama', 'OpenAI 兼容'].includes(b.source)
+        ? b.source
+        : 'OpenAI 兼容'
+      const endpoint = String(b.endpoint || '').trim()
+      const isExternal =
+        typeof b.isExternal === 'boolean'
+          ? b.isExternal
+          : source === 'OpenAI 兼容' && !/^https?:\/\/(127\.0\.0\.1|localhost|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(endpoint)
+
+      const now = new Date().toISOString()
+      const record: ModelConfigRecord = {
+        id: `m-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        name,
+        type,
+        source,
+        endpoint,
+        modelId: String(b.modelId || name).trim(),
+        apiKey: typeof b.apiKey === 'string' ? b.apiKey.trim() : '',
+        isExternal,
+        ctxSize: Number(b.ctxSize) || 32768,
+        capabilities: {
+          chat: type === 'Chat' || type === 'VLM',
+          functionCalling: false,
+          structuredOutput: false,
+          thinking: false,
+          vision: type === 'VLM',
+          contextWindow: Number(b.ctxSize) || 32768,
+          verified: false,
+          online: false,
+        },
+        isDefault: Boolean(b.isDefault),
+        createdAt: now,
+        updatedAt: now,
+      }
+      await repo.upsertModel(record)
+      if (b.autoProbe !== false && endpoint) {
+        await probeModelCapabilities(record.id).catch(() => {})
+      }
+      const saved = await repo.findModel(record.id, false)
+      await repo.addAudit(user.id, user.displayName, 'model.create', name, `source=${source} external=${isExternal}`)
+      res.status(201).json({ success: true, model: saved })
+    }),
+  )
+
+  app.post(
+    '/api/wai/models/:id/probe',
+    asyncHandler(async (req, res) => {
+      const caps = await probeModelCapabilities(String(req.params.id))
+      const model = await repo.findModel(String(req.params.id), false)
+      res.json({ success: true, capabilities: caps, model })
+    }),
+  )
+
+  app.put(
+    '/api/wai/models/:id/default',
+    requireSuperAdmin,
+    asyncHandler(async (req, res) => {
+      const ok = await repo.setDefaultModel(String(req.params.id))
+      if (!ok) {
+        res.status(404).json({ success: false, message: '模型不存在' })
+        return
+      }
+      res.json({ success: true })
+    }),
+  )
+
+  app.delete(
+    '/api/wai/models/:id',
+    requireSuperAdmin,
+    asyncHandler(async (req, res) => {
+      await repo.deleteModel(String(req.params.id))
+      res.json({ success: true })
+    }),
+  )
+
+  // ==================== Unified Agents (Creator-Controlled Visibility: private | department) ====================
+  app.get(
+    '/api/wai/agents',
+    asyncHandler(async (req, res) => {
+      const agents = await repo.listAgentsForUser(req.waiAuth!.effectiveUser)
+      res.json({ agents })
+    }),
+  )
+
+  app.post(
+    '/api/wai/agents',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      if (user.role === 'viewer') {
+        res.status(403).json({ success: false, message: '只读成员无权创建智能体' })
+        return
+      }
+      const b = req.body || {}
+      const name = String(b.name || '').trim()
+      if (!name) {
+        res.status(400).json({ success: false, message: '智能体名称不能为空' })
+        return
+      }
+      const now = new Date().toISOString()
+      const agent: AgentConfigRecord = {
+        id: `ag-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        name,
+        icon: String(b.icon || '✦').slice(0, 4),
+        description: String(b.description || '').trim(),
+        systemPrompt:
+          String(b.systemPrompt || '').trim() ||
+          '你是 wAi 企业知识库智能助手。请严格基于授权资料作答，准确标注来源引用。',
+        primaryModelId: String(b.primaryModelId || '').trim(),
+        visibility: b.visibility === 'department' ? 'department' : 'private',
+        ownerId: user.id,
+        ownerName: user.displayName,
+        ownerDeptId: user.primaryDeptId,
+        ragEnabled: b.ragEnabled !== false,
+        agenticRagEnabled: b.agenticRagEnabled !== false,
+        kbIds: Array.isArray(b.kbIds) ? b.kbIds.map(String) : ['kb-1', 'kb-2', 'kb-3'],
+        includeSharedSpace: b.includeSharedSpace !== false,
+        memoryEnabled: b.memoryEnabled !== false,
+        skillIds: Array.isArray(b.skillIds) ? b.skillIds.map(String) : [],
+        mcpToolIds: Array.isArray(b.mcpToolIds) ? b.mcpToolIds.map(String) : [],
+        maxTurns: Math.max(1, Math.min(12, Number(b.maxTurns) || 6)),
+        isDefault: Boolean(b.isDefault) && req.waiAuth!.realUser.role === 'super_admin',
+        enabled: b.enabled !== false,
+        createdAt: now,
+        updatedAt: now,
+      }
+      await repo.upsertAgent(agent)
+      await repo.addAudit(user.id, user.displayName, 'agent.create', agent.name, `visibility=${agent.visibility} model=${agent.primaryModelId}`)
+      res.status(201).json({ success: true, agent })
+    }),
+  )
+
+  app.put(
+    '/api/wai/agents/:id',
+    asyncHandler(async (req, res) => {
+      const existing = await repo.findAgent(String(req.params.id))
+      if (!existing) {
+        res.status(404).json({ success: false, message: '智能体不存在' })
+        return
+      }
+      if (!canEditAgent(existing, req)) {
+        res.status(403).json({ success: false, message: '无权修改他人的智能体配置' })
+        return
+      }
+      const b = req.body || {}
+      const updated: AgentConfigRecord = {
+        ...existing,
+        name: typeof b.name === 'string' && b.name.trim() ? b.name.trim() : existing.name,
+        icon: typeof b.icon === 'string' ? b.icon.slice(0, 4) : existing.icon,
+        description: typeof b.description === 'string' ? b.description.trim() : existing.description,
+        systemPrompt: typeof b.systemPrompt === 'string' ? b.systemPrompt : existing.systemPrompt,
+        primaryModelId: typeof b.primaryModelId === 'string' ? b.primaryModelId : existing.primaryModelId,
+        visibility: b.visibility === 'department' ? 'department' : b.visibility === 'private' ? 'private' : existing.visibility,
+        ragEnabled: typeof b.ragEnabled === 'boolean' ? b.ragEnabled : existing.ragEnabled,
+        agenticRagEnabled: typeof b.agenticRagEnabled === 'boolean' ? b.agenticRagEnabled : existing.agenticRagEnabled,
+        kbIds: Array.isArray(b.kbIds) ? b.kbIds.map(String) : existing.kbIds,
+        includeSharedSpace: typeof b.includeSharedSpace === 'boolean' ? b.includeSharedSpace : existing.includeSharedSpace,
+        memoryEnabled: typeof b.memoryEnabled === 'boolean' ? b.memoryEnabled : existing.memoryEnabled,
+        skillIds: Array.isArray(b.skillIds) ? b.skillIds.map(String) : existing.skillIds,
+        mcpToolIds: Array.isArray(b.mcpToolIds) ? b.mcpToolIds.map(String) : existing.mcpToolIds,
+        maxTurns: typeof b.maxTurns === 'number' ? Math.max(1, Math.min(12, b.maxTurns)) : existing.maxTurns,
+        isDefault:
+          typeof b.isDefault === 'boolean' && req.waiAuth!.realUser.role === 'super_admin'
+            ? b.isDefault
+            : existing.isDefault,
+        enabled: typeof b.enabled === 'boolean' ? b.enabled : existing.enabled,
+        updatedAt: new Date().toISOString(),
+      }
+      await repo.upsertAgent(updated)
+      res.json({ success: true, agent: updated })
+    }),
+  )
+
+  app.post(
+    '/api/wai/agents/:id/duplicate',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      if (user.role === 'viewer') {
+        res.status(403).json({ success: false, message: '只读成员无权复制智能体' })
+        return
+      }
+      const accessible = await repo.listAgentsForUser(user)
+      const source = accessible.find((a) => a.id === String(req.params.id))
+      if (!source) {
+        res.status(404).json({ success: false, message: '智能体不存在' })
+        return
+      }
+      const now = new Date().toISOString()
+      const copy: AgentConfigRecord = {
+        ...source,
+        id: `ag-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        name: `${source.name} (副本)`,
+        ownerId: user.id,
+        ownerName: user.displayName,
+        ownerDeptId: user.primaryDeptId,
+        visibility: 'private',
+        isDefault: false,
+        createdAt: now,
+        updatedAt: now,
+      }
+      await repo.upsertAgent(copy)
+      res.status(201).json({ success: true, agent: copy })
+    }),
+  )
+
+  app.delete(
+    '/api/wai/agents/:id',
+    asyncHandler(async (req, res) => {
+      const existing = await repo.findAgent(String(req.params.id))
+      if (!existing) {
+        res.status(404).json({ success: false, message: '智能体不存在' })
+        return
+      }
+      if (!canEditAgent(existing, req)) {
+        res.status(403).json({ success: false, message: '无权删除他人智能体' })
+        return
+      }
+      if (existing.isDefault) {
+        res.status(400).json({ success: false, message: '默认智能体不可直接删除，请先切换其他默认智能体' })
+        return
+      }
+      await repo.deleteAgent(existing.id)
+      res.json({ success: true })
+    }),
+  )
+
+  // ==================== Skills Registry & Script Safety Gate ====================
+  app.get(
+    '/api/wai/skills',
+    asyncHandler(async (_req, res) => {
+      res.json({ skills: await repo.listSkills() })
+    }),
+  )
+
+  app.post(
+    '/api/wai/skills',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      if (user.role === 'viewer') {
+        res.status(403).json({ success: false, message: '只读成员无权创建或导入 Skill' })
+        return
+      }
+      const b = req.body || {}
+      const rawMd = String(b.rawMarkdown || b.markdownBody || '').trim()
+      const parsed = rawMd ? parseSkillMarkdown(rawMd, String(b.name || '新 Skill')) : null
+      const name = String(b.name || parsed?.name || '').trim()
+      if (!name) {
+        res.status(400).json({ success: false, message: 'Skill 名称或 SKILL.md 内容不能为空' })
+        return
+      }
+      const scriptFiles = Array.isArray(b.scriptFiles) ? b.scriptFiles.map(String).filter(Boolean) : []
+      const hasScripts = Boolean(b.hasScripts) || scriptFiles.length > 0
+      const now = new Date().toISOString()
+      const skill: SkillRecord = {
+        id: createSkillId(),
+        name,
+        version: String(b.version || parsed?.version || '1.0'),
+        description: String(b.description || parsed?.description || '').trim(),
+        triggerHints: Array.isArray(b.triggerHints)
+          ? b.triggerHints.map(String).filter(Boolean)
+          : parsed?.triggerHints || [],
+        markdownBody: parsed ? parsed.markdownBody : String(b.markdownBody || '').trim(),
+        requiredTools: Array.isArray(b.requiredTools)
+          ? b.requiredTools.map(String)
+          : parsed?.requiredTools || [],
+        hasScripts,
+        scriptFiles,
+        // Scripts are ALWAYS unapproved by default on import!
+        scriptApproved: false,
+        enabled: b.enabled !== false,
+        createdBy: user.username,
+        createdAt: now,
+        updatedAt: now,
+      }
+      await repo.upsertSkill(skill)
+      await repo.addAudit(user.id, user.displayName, 'skill.create', skill.name, `hasScripts=${hasScripts}`)
+      res.status(201).json({ success: true, skill })
+    }),
+  )
+
+  app.put(
+    '/api/wai/skills/:id',
+    asyncHandler(async (req, res) => {
+      const cur = await repo.findSkill(String(req.params.id))
+      if (!cur) {
+        res.status(404).json({ success: false, message: 'Skill 不存在' })
+        return
+      }
+      const user = req.waiAuth!.effectiveUser
+      if (req.waiAuth!.realUser.role !== 'super_admin' && cur.createdBy !== user.username) {
+        res.status(403).json({ success: false, message: '无权编辑他人创建的 Skill' })
+        return
+      }
+      const b = req.body || {}
+      const updated: SkillRecord = {
+        ...cur,
+        name: typeof b.name === 'string' && b.name.trim() ? b.name.trim() : cur.name,
+        version: typeof b.version === 'string' ? b.version.trim() : cur.version,
+        description: typeof b.description === 'string' ? b.description.trim() : cur.description,
+        triggerHints: Array.isArray(b.triggerHints) ? b.triggerHints.map(String) : cur.triggerHints,
+        markdownBody: typeof b.markdownBody === 'string' ? b.markdownBody : cur.markdownBody,
+        enabled: typeof b.enabled === 'boolean' ? b.enabled : cur.enabled,
+        updatedAt: new Date().toISOString(),
+      }
+      await repo.upsertSkill(updated)
+      res.json({ success: true, skill: updated })
+    }),
+  )
+
+  app.post(
+    '/api/wai/skills/:id/approve-scripts',
+    requireSuperAdmin,
+    asyncHandler(async (req, res) => {
+      const cur = await repo.findSkill(String(req.params.id))
+      if (!cur) {
+        res.status(404).json({ success: false, message: 'Skill 不存在' })
+        return
+      }
+      const approve = Boolean(req.body?.approved)
+      const updated: SkillRecord = {
+        ...cur,
+        scriptApproved: approve,
+        scriptApprovedBy: approve ? req.waiAuth!.realUser.username : undefined,
+        updatedAt: new Date().toISOString(),
+      }
+      await repo.upsertSkill(updated)
+      await repo.addAudit(
+        req.waiAuth!.realUser.id,
+        req.waiAuth!.realUser.displayName,
+        'skill.script_approval',
+        cur.name,
+        `approved=${approve}`,
+      )
+      res.json({ success: true, skill: updated })
+    }),
+  )
+
+  app.delete(
+    '/api/wai/skills/:id',
+    asyncHandler(async (req, res) => {
+      const cur = await repo.findSkill(String(req.params.id))
+      if (!cur) {
+        res.status(404).json({ success: false, message: 'Skill 不存在' })
+        return
+      }
+      if (req.waiAuth!.realUser.role !== 'super_admin' && cur.createdBy !== req.waiAuth!.effectiveUser.username) {
+        res.status(403).json({ success: false, message: '无权删除该 Skill' })
+        return
+      }
+      await repo.deleteSkill(cur.id)
+      res.json({ success: true })
+    }),
+  )
+
+  // ==================== MCP Servers & Tool-Level Permissions ====================
+  app.get(
+    '/api/wai/mcp/servers',
+    asyncHandler(async (_req, res) => {
+      const [servers, tools] = await Promise.all([repo.listMcpServers(), repo.listMcpTools()])
+      res.json({
+        servers: servers.map((s) => ({ ...s, envEnc: undefined, authEnc: undefined })),
+        tools,
+      })
+    }),
+  )
+
+  app.post(
+    '/api/wai/mcp/servers',
+    asyncHandler(async (req, res) => {
+      const auth = req.waiAuth!
+      if (auth.effectiveUser.role === 'viewer') {
+        res.status(403).json({ success: false, message: '只读成员无权新增 MCP Server' })
+        return
+      }
+      const b = req.body || {}
+      const transport = b.transport === 'stdio' ? 'stdio' : 'streamable_http'
+      // Mandatory Security Rule: Local Stdio MCP command execution is Super-Admin ONLY!
+      if (transport === 'stdio' && auth.realUser.role !== 'super_admin') {
+        res.status(403).json({ success: false, message: '本地 Stdio MCP 命令属于超级管理员配置，普通成员仅可接入远程 Streamable HTTP' })
+        return
+      }
+      const name = String(b.name || '').trim()
+      if (!name) {
+        res.status(400).json({ success: false, message: 'MCP Server 名称不能为空' })
+        return
+      }
+      const envObj = b.env && typeof b.env === 'object' ? (b.env as Record<string, string>) : {}
+      const envKeys = Object.keys(envObj)
+      const now = new Date().toISOString()
+      const server: McpServerRecord = {
+        id: `mcp-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        name,
+        transport,
+        command: transport === 'stdio' ? String(b.command || '').trim() : undefined,
+        args: transport === 'stdio' && Array.isArray(b.args) ? b.args.map(String) : [],
+        endpoint: transport === 'streamable_http' ? String(b.endpoint || '').trim() : undefined,
+        envEnc: envKeys.length ? encryptSecret(JSON.stringify(envObj)) : '',
+        envKeys,
+        authEnc: b.authToken ? encryptSecret(String(b.authToken).trim()) : '',
+        status: 'offline',
+        enabled: true,
+        createdBy: auth.effectiveUser.username,
+        createdAt: now,
+        updatedAt: now,
+      }
+      await repo.upsertMcpServer(server)
+      let discovered: { online: boolean; tools: any[]; error?: string } = { online: false, tools: [] }
+      if (b.autoDiscover !== false) {
+        discovered = await connectAndDiscoverMcpTools(server.id)
+      }
+      const refreshed = await repo.findMcpServer(server.id)
+      await repo.addAudit(auth.effectiveUser.id, auth.effectiveUser.displayName, 'mcp.create', name, `transport=${transport} online=${discovered.online}`)
+      res.status(201).json({
+        success: true,
+        server: refreshed ? { ...refreshed, envEnc: undefined, authEnc: undefined } : undefined,
+        tools: discovered.tools,
+        error: discovered.error,
+      })
+    }),
+  )
+
+  app.post(
+    '/api/wai/mcp/servers/:id/discover',
+    asyncHandler(async (req, res) => {
+      const result = await connectAndDiscoverMcpTools(String(req.params.id))
+      const server = await repo.findMcpServer(String(req.params.id))
+      res.json({
+        success: result.online,
+        server: server ? { ...server, envEnc: undefined, authEnc: undefined } : undefined,
+        tools: result.tools,
+        error: result.error,
+      })
+    }),
+  )
+
+  app.delete(
+    '/api/wai/mcp/servers/:id',
+    requireSuperAdmin,
+    asyncHandler(async (req, res) => {
+      await repo.deleteMcpServer(String(req.params.id))
+      res.json({ success: true })
+    }),
+  )
+
+  app.get(
+    '/api/wai/mcp/tools',
+    asyncHandler(async (req, res) => {
+      const serverId = req.query.serverId ? String(req.query.serverId) : undefined
+      res.json({ tools: await repo.listMcpTools(serverId) })
+    }),
+  )
+
+  app.put(
+    '/api/wai/mcp/tools/:id',
+    requireSuperAdmin,
+    asyncHandler(async (req, res) => {
+      const b = req.body || {}
+      const updated = await repo.updateMcpToolPolicy(String(req.params.id), {
+        riskLevel: ['read', 'write', 'egress', 'high_risk'].includes(b.riskLevel) ? b.riskLevel : undefined,
+        requireApproval: typeof b.requireApproval === 'boolean' ? b.requireApproval : undefined,
+        enabled: typeof b.enabled === 'boolean' ? b.enabled : undefined,
+      })
+      if (!updated) {
+        res.status(404).json({ success: false, message: 'MCP 工具不存在' })
+        return
+      }
+      await repo.addAudit(
+        req.waiAuth!.realUser.id,
+        req.waiAuth!.realUser.displayName,
+        'mcp.tool_policy',
+        `${updated.serverName}/${updated.name}`,
+        `risk=${updated.riskLevel} approval=${updated.requireApproval} enabled=${updated.enabled}`,
+      )
+      res.json({ success: true, tool: updated })
+    }),
+  )
+
+  // ==================== @ Scope Picker Options (Zero Existence Disclosure!) ====================
+  app.get(
+    '/api/wai/scope-options',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      const docs = await repo.listDocuments()
+      const sharedDocs: Array<{ id: string; name: string; ownerDeptId: string; permission: string }> = []
+      const folderCounts = new Map<string, number>()
+      const files: Array<{ id: string; kbId: string; folderPath: string; name: string; isCrossDeptShare: boolean }> = []
+
+      for (const doc of docs) {
+        if (doc.status !== 'ready') continue
+        const acc = evaluateAclAccess(user, doc.acl, doc.ownerId, doc.ownerDeptId, doc.chunkMode)
+        if (!acc.allowed) continue
+        files.push({
+          id: doc.id,
+          kbId: doc.kbId,
+          folderPath: doc.folderPath || '',
+          name: doc.name,
+          isCrossDeptShare: acc.isCrossDeptShare,
+        })
+        if (acc.isCrossDeptShare) {
+          sharedDocs.push({
+            id: doc.id,
+            name: doc.name,
+            ownerDeptId: doc.ownerDeptId,
+            permission: acc.effectivePermission,
+          })
+        }
+        if (doc.folderPath) {
+          folderCounts.set(doc.folderPath, (folderCounts.get(doc.folderPath) || 0) + 1)
+        }
+      }
+
+      const folders = Array.from(folderCounts.entries()).map(([path, count]) => ({ path, count }))
+      res.json({ sharedDocs, folders, files })
+    }),
+  )
+
+  // ==================== Persistent Sessions, Archives, Pinned Facts & Attachments ====================
+  app.get(
+    '/api/wai/sessions',
+    asyncHandler(async (req, res) => {
+      const sessions = await repo.listSessions(req.waiAuth!.effectiveUser.id)
+      res.json({ sessions })
+    }),
+  )
+
+  app.post(
+    '/api/wai/sessions',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      const now = new Date().toISOString()
+      const session = {
+        id: `sess-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        ownerUserId: user.id,
+        agentId: String(req.body?.agentId || 'agent-default'),
+        title: String(req.body?.title || '新对话').slice(0, 60),
+        compactedSummary: '',
+        lastPrefixFingerprint: '',
+        createdAt: now,
+        updatedAt: now,
+      }
+      await repo.upsertSession(session)
+      res.status(201).json({ success: true, session })
+    }),
+  )
+
+  app.get(
+    '/api/wai/sessions/:id',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      const session = await repo.findSessionForUser(String(req.params.id), user.id)
+      if (!session) {
+        res.status(404).json({ success: false, message: '会话不存在' })
+        return
+      }
+      const [messages, pinnedFacts, archives] = await Promise.all([
+        repo.listSessionMessages(session.id, false),
+        repo.listPinnedFacts(session.id, user.id),
+        repo.listArchivesForUser(session.id, user.id),
+      ])
+      res.json({ session, messages, pinnedFacts, archives })
+    }),
+  )
+
+  app.delete(
+    '/api/wai/sessions/:id',
+    asyncHandler(async (req, res) => {
+      const ok = await repo.deleteSessionForUser(String(req.params.id), req.waiAuth!.effectiveUser.id)
+      if (!ok) {
+        res.status(404).json({ success: false, message: '会话不存在' })
+        return
+      }
+      res.json({ success: true })
+    }),
+  )
+
+  app.get(
+    '/api/wai/sessions/:id/archives',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      const session = await repo.findSessionForUser(String(req.params.id), user.id)
+      if (!session) {
+        res.status(404).json({ success: false, message: '会话不存在' })
+        return
+      }
+      res.json({ archives: await repo.listArchivesForUser(session.id, user.id) })
+    }),
+  )
+
+  app.post(
+    '/api/wai/sessions/:id/pinned-facts',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      const session = await repo.findSessionForUser(String(req.params.id), user.id)
+      if (!session) {
+        res.status(404).json({ success: false, message: '会话不存在' })
+        return
+      }
+      const content = String(req.body?.content || '').trim()
+      if (!content) {
+        res.status(400).json({ success: false, message: '固定事实内容不能为空' })
+        return
+      }
+      const fact = {
+        id: `pin-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        sessionId: session.id,
+        ownerUserId: user.id,
+        content,
+        sourceDocIds: Array.isArray(req.body?.sourceDocIds) ? req.body.sourceDocIds.map(String) : [],
+        createdAt: new Date().toISOString(),
+      }
+      await repo.insertPinnedFact(fact)
+      res.status(201).json({ success: true, fact })
+    }),
+  )
+
+  app.delete(
+    '/api/wai/sessions/:id/pinned-facts/:factId',
+    asyncHandler(async (req, res) => {
+      await repo.deletePinnedFact(String(req.params.factId), req.waiAuth!.effectiveUser.id)
+      res.json({ success: true })
+    }),
+  )
+
+  app.post(
+    '/api/wai/attachments',
+    upload.single('file'),
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      const file = req.file
+      if (!file) {
+        res.status(400).json({ success: false, message: '请选择要上传的附件文件' })
+        return
+      }
+      // Decode UTF-8 filenames safely from multipart latin1 header
+      const originalName = Buffer.from(file.originalname, 'latin1').toString('utf8')
+      const record = await saveAndParseAttachment({
+        user,
+        sessionId: req.body?.sessionId ? String(req.body.sessionId) : undefined,
+        filename: originalName,
+        mimeType: file.mimetype,
+        buffer: file.buffer,
+      })
+      res.status(201).json({
+        success: true,
+        attachment: {
+          id: record.id,
+          filename: record.filename,
+          mimeType: record.mimeType,
+          sizeBytes: record.sizeBytes,
+          tokenCount: record.tokenCount,
+          preview: record.parsedText.slice(0, 300),
+          createdAt: record.createdAt,
+        },
+      })
+    }),
+  )
+
+  // ==================== Unified Agent Chat (JSON + SSE Stream), Cancel & Persistent Approvals ====================
+  async function resolveIncomingChatMessages(
+    sessionId: string,
+    body: Record<string, any>,
+  ): Promise<Array<{ role: 'user' | 'assistant' | 'system'; content: string }>> {
+    if (Array.isArray(body.messages) && body.messages.length > 0) {
+      return body.messages
+    }
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+    const persisted = await repo.listSessionMessages(sessionId, false)
+    const history: Array<{ role: 'user' | 'assistant' | 'system'; content: string }> = persisted
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }))
+    if (prompt) history.push({ role: 'user', content: prompt })
+    return history
+  }
+
+  app.post(
+    '/api/wai/chat',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      const b = req.body || {}
+      const promptText = typeof b.prompt === 'string' ? b.prompt.trim() : ''
+      let sessionId = String(b.sessionId || '')
+      if (sessionId) {
+        const existing = await repo.findSessionForUser(sessionId, user.id)
+        if (!existing) sessionId = ''
+      }
+      if (!sessionId) {
+        sessionId = `sess-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`
+        const firstUser =
+          promptText || (Array.isArray(b.messages) ? b.messages.find((m: any) => m?.role === 'user')?.content : '')
+        const now = new Date().toISOString()
+        await repo.upsertSession({
+          id: sessionId,
+          ownerUserId: user.id,
+          agentId: String(b.agentId || 'agent-default'),
+          title: String(firstUser || '新对话').slice(0, 26),
+          compactedSummary: String(b.contextSummary || ''),
+          lastPrefixFingerprint: '',
+          createdAt: now,
+          updatedAt: now,
+        })
+      }
+
+      const incoming = await resolveIncomingChatMessages(sessionId, b)
+      const lastUser = [...incoming].reverse().find((m: any) => m?.role === 'user')
+      const attachmentIds = Array.isArray(b.attachmentIds) ? b.attachmentIds.map(String) : []
+      const atts = await repo.findAttachmentsForUser(attachmentIds, user.id)
+
+      if (lastUser?.content) {
+        await repo.insertMessage({
+          id: `msg-u-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          sessionId,
+          role: 'user',
+          content: String(lastUser.content),
+          attachments: atts.map((a) => ({ id: a.id, filename: a.filename, mimeType: a.mimeType, sizeBytes: a.sizeBytes })),
+          archived: false,
+          createdAt: new Date().toISOString(),
+        })
+      }
+
+      const outcome = await executeAgentTurn({
+        user,
+        sessionId,
+        agentId: b.agentId ? String(b.agentId) : undefined,
+        overrideModelId: b.overrideModelId ? String(b.overrideModelId) : undefined,
+        requestedMode: (['auto', 'direct', 'standard_rag', 'agentic_rag'].includes(b.mode) ? b.mode : 'auto') as ExecutionMode,
+        messages: incoming,
+        scope: b.scope,
+        attachmentIds,
+        reasoningEffort: b.reasoningEffort,
+        contextSummary: b.contextSummary,
+        temperature: typeof b.temperature === 'number' ? b.temperature : 0.4,
+        stream: false,
+      })
+
+      await repo.insertMessage({
+        id: `msg-a-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        sessionId,
+        role: 'assistant',
+        content: outcome.reply,
+        thinking: outcome.thinking || undefined,
+        steps: outcome.steps,
+        citations: outcome.citations as unknown as Array<Record<string, unknown>>,
+        meta: {
+          runId: outcome.runId,
+          model: outcome.model,
+          mode: outcome.mode,
+          promptPrefixFingerprint: outcome.promptPrefixFingerprint,
+          ttftMs: outcome.ttftMs,
+          cacheHitRate: outcome.cacheHitRate,
+          cacheSource: outcome.cacheSource,
+          degradedReason: outcome.degradedReason,
+          pendingApproval: outcome.pendingApproval,
+        },
+        archived: false,
+        createdAt: new Date().toISOString(),
+      })
+
+      const sess = await repo.findSessionForUser(sessionId, user.id)
+      if (sess) {
+        await repo.upsertSession({
+          ...sess,
+          agentId: b.agentId ? String(b.agentId) : sess.agentId,
+          lastPrefixFingerprint: outcome.promptPrefixFingerprint,
+        })
+      }
+
+      res.json({ success: true, answer: outcome.reply, ...outcome })
+    }),
+  )
+
+  app.post(
+    '/api/wai/chat/stream',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      const b = req.body || {}
+      const promptText = typeof b.prompt === 'string' ? b.prompt.trim() : ''
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+      res.setHeader('Cache-Control', 'no-cache, no-transform')
+      res.setHeader('Connection', 'keep-alive')
+      const sendEvent = (event: string, data: unknown) => {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+      }
+
+      let sessionId = String(b.sessionId || '')
+      if (sessionId) {
+        const existing = await repo.findSessionForUser(sessionId, user.id)
+        if (!existing) sessionId = ''
+      }
+      if (!sessionId) {
+        sessionId = `sess-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`
+        const firstUser =
+          promptText || (Array.isArray(b.messages) ? b.messages.find((m: any) => m?.role === 'user')?.content : '')
+        const now = new Date().toISOString()
+        await repo.upsertSession({
+          id: sessionId,
+          ownerUserId: user.id,
+          agentId: String(b.agentId || 'agent-default'),
+          title: String(firstUser || '新对话').slice(0, 26),
+          compactedSummary: String(b.contextSummary || ''),
+          lastPrefixFingerprint: '',
+          createdAt: now,
+          updatedAt: now,
+        })
+      }
+
+      const incoming = await resolveIncomingChatMessages(sessionId, b)
+      const lastUser = [...incoming].reverse().find((m: any) => m?.role === 'user')
+      const attachmentIds = Array.isArray(b.attachmentIds) ? b.attachmentIds.map(String) : []
+      const atts = await repo.findAttachmentsForUser(attachmentIds, user.id)
+
+      if (lastUser?.content) {
+        await repo.insertMessage({
+          id: `msg-u-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          sessionId,
+          role: 'user',
+          content: String(lastUser.content),
+          attachments: atts.map((a) => ({ id: a.id, filename: a.filename, mimeType: a.mimeType, sizeBytes: a.sizeBytes })),
+          archived: false,
+          createdAt: new Date().toISOString(),
+        })
+      }
+
+      try {
+        const outcome = await executeAgentTurn({
+          user,
+          sessionId,
+          agentId: b.agentId ? String(b.agentId) : undefined,
+          overrideModelId: b.overrideModelId ? String(b.overrideModelId) : undefined,
+          requestedMode: (['auto', 'direct', 'standard_rag', 'agentic_rag'].includes(b.mode) ? b.mode : 'auto') as ExecutionMode,
+          messages: incoming,
+          scope: b.scope,
+          attachmentIds,
+          reasoningEffort: b.reasoningEffort,
+          contextSummary: b.contextSummary,
+          temperature: typeof b.temperature === 'number' ? b.temperature : 0.4,
+          stream: true,
+          callbacks: {
+            onStep: (step) => sendEvent('step', step),
+            onToken: (delta) => sendEvent('token', { delta }),
+            onThinking: (delta) => sendEvent('thinking', { delta }),
+            onApprovalRequired: (approval) => sendEvent('approval', approval),
+          },
+        })
+
+        await repo.insertMessage({
+          id: `msg-a-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          sessionId,
+          role: 'assistant',
+          content: outcome.reply,
+          thinking: outcome.thinking || undefined,
+          steps: outcome.steps,
+          citations: outcome.citations as unknown as Array<Record<string, unknown>>,
+          meta: {
+            runId: outcome.runId,
+            model: outcome.model,
+            mode: outcome.mode,
+            promptPrefixFingerprint: outcome.promptPrefixFingerprint,
+            ttftMs: outcome.ttftMs,
+            cacheHitRate: outcome.cacheHitRate,
+            cacheSource: outcome.cacheSource,
+            degradedReason: outcome.degradedReason,
+            pendingApproval: outcome.pendingApproval,
+          },
+          archived: false,
+          createdAt: new Date().toISOString(),
+        })
+
+        sendEvent('done', { answer: outcome.reply, ...outcome })
+      } catch (err: any) {
+        sendEvent('error', { message: String(err?.message || err) })
+      } finally {
+        res.end()
+      }
+    }),
+  )
+
+  app.post('/api/wai/runs/:id/cancel', (req, res) => {
+    const cancelled = cancelActiveRun(String(req.params.id))
+    res.json({ success: true, cancelled })
+  })
+
+  app.get(
+    '/api/wai/approvals',
+    asyncHandler(async (req, res) => {
+      const approvals = await repo.listPendingApprovalsForUser(req.waiAuth!.effectiveUser.id)
+      res.json({
+        approvals: approvals.map((a) => ({ ...a, rawArgsEnc: undefined, resumeStateJson: undefined })),
+      })
+    }),
+  )
+
+  app.post(
+    '/api/wai/approvals/:id/resolve',
+    asyncHandler(async (req, res) => {
+      const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected'
+      try {
+        const outcome = await resolveToolApprovalAndResume({
+          approvalId: String(req.params.id),
+          decision,
+          user: req.waiAuth!.effectiveUser,
+        })
+        await repo.insertMessage({
+          id: `msg-a-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          sessionId: outcome.sessionId,
+          role: 'assistant',
+          content: outcome.reply,
+          thinking: outcome.thinking || undefined,
+          steps: outcome.steps,
+          citations: outcome.citations as unknown as Array<Record<string, unknown>>,
+          archived: false,
+          createdAt: new Date().toISOString(),
+        })
+        res.json({ success: true, answer: outcome.reply, ...outcome })
+      } catch (err: any) {
+        const msg = String(err?.message || err)
+        if (msg.includes('不存在') || msg.includes('无权')) {
+          res.status(404).json({ success: false, message: msg })
+          return
+        }
+        throw err
+      }
+    }),
+  )
+
+  // ==================== Admin Telemetry, Retrieval Quality Eval & Load Benchmark ====================
+  app.get(
+    '/api/wai/admin/telemetry',
+    requireSuperAdmin,
+    asyncHandler(async (_req, res) => {
+      const telemetry = await repo.getTelemetrySummary()
+      const governors = concurrencyGovernor.snapshots()
+      res.json({
+        ...telemetry,
+        ttft: {
+          p50Ms: telemetry.ttftP50Ms,
+          p95Ms: telemetry.ttftP95Ms,
+          sampleCount: telemetry.ttftSampleCount,
+        },
+        promptCache: {
+          avgHitRate: telemetry.avgEngineCacheHitRate,
+          reportedCount: telemetry.cacheReportedRuns,
+        },
+        db: {
+          dialect: db.dialect,
+          label: db.label,
+          hasPgVector: db.hasPgVector,
+          hasSqliteFts5: db.hasSqliteFts5,
+        },
+        breakers: circuitBreakers.snapshots(),
+        governors,
+        concurrency: governors,
+      })
+    }),
+  )
+
+  app.post(
+    '/api/wai/admin/eval/retrieval',
+    requireSuperAdmin,
+    asyncHandler(async (req, res) => {
+      const samples = Array.isArray(req.body?.samples) ? req.body.samples : []
+      const report = await runRetrievalEvaluation({
+        user: req.waiAuth!.effectiveUser,
+        samples,
+        topK: Number(req.body?.topK) || 5,
+      })
+      res.json({ success: true, report })
+    }),
+  )
+
+  app.post(
+    '/api/wai/admin/eval/benchmark',
+    requireSuperAdmin,
+    asyncHandler(async (req, res) => {
+      const queries = Array.isArray(req.body?.queries) ? req.body.queries.map(String) : []
+      const report = await runRetrievalLoadBenchmark({
+        user: req.waiAuth!.effectiveUser,
+        queries,
+        concurrency: Number(req.body?.concurrency) || 8,
+        iterations: Number(req.body?.iterations) || 32,
+      })
+      res.json({ success: true, report })
+    }),
+  )
+}

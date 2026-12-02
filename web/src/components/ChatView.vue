@@ -1,101 +1,438 @@
 <template>
-  <div class="h-full flex flex-col max-w-4xl mx-auto px-4 py-4">
-    <!-- ==================== PLAN C: ULTRA-MINIMAL CENTERED EMPTY STATE ==================== -->
-    <div v-if="!activeMessages.length" class="flex-1 flex flex-col items-center justify-center px-2 pb-12">
-      <div class="w-full max-w-2xl space-y-6">
-        <h2 class="text-center text-2xl font-semibold tracking-tight text-slate-800 dark:text-slate-100">
-          {{ greetingText }}
-        </h2>
+  <div class="h-full flex flex-col relative">
+    <!-- Messages Area (Widened max-w-5xl) -->
+    <div ref="scrollBox" class="flex-1 overflow-y-auto subtle-scroll">
+      <!-- Pure Minimal Empty State (Zero Status Clutter) -->
+      <div
+        v-if="!activeMessages.length"
+        class="min-h-full max-w-5xl mx-auto px-4 sm:px-8 flex flex-col items-center justify-center py-12"
+      >
+        <div class="text-center mb-8 space-y-2">
+          <div class="text-3xl mb-2">{{ currentAgent?.icon || '✦' }}</div>
+          <h1 class="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+            {{ greetingText }}
+          </h1>
+          <p v-if="currentAgent?.description" class="text-sm text-slate-500 dark:text-slate-400 max-w-xl mx-auto">
+            {{ currentAgent.description }}
+          </p>
+        </div>
 
-        <!-- Centered Composer -->
-        <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 shadow-sm focus-within:border-indigo-500 transition-colors space-y-3">
-          <textarea
-            v-model="draft"
-            rows="3"
-            placeholder="问点什么吧..."
-            @keydown.enter.exact.prevent="send"
-            class="w-full bg-transparent text-sm text-slate-800 dark:text-slate-100 resize-none focus:outline-none placeholder:text-slate-400"
-          />
-
-          <div class="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800">
-            <!-- Scope Pills -->
-            <div class="flex flex-wrap items-center gap-1.5">
-              <button
-                v-for="kb in store.kbs"
-                :key="kb.id"
-                type="button"
-                @click="toggleKb(kb.id)"
-                class="px-2 py-0.5 rounded-full text-xs border transition-colors"
-                :class="
-                  selectedKbIds.includes(kb.id)
-                    ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-400 text-indigo-700 dark:text-indigo-300 font-medium'
-                    : 'border-slate-200 dark:border-slate-700 text-slate-500 hover:border-slate-400'
-                "
+        <!-- Centered Widened Composer in Empty State -->
+        <div class="w-full max-w-4xl">
+          <div
+            class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm focus-within:border-indigo-400 dark:focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/10 transition-all"
+          >
+            <!-- Selected @ Scope Chips + Uploaded Attachment Chips -->
+            <div v-if="scopeChips.length || pendingAttachments.length" class="px-4 pt-3 flex flex-wrap gap-1.5">
+              <span
+                v-for="chip in scopeChips"
+                :key="chip.key"
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800"
               >
-                @{{ kb.name }}
-              </button>
-              <button
-                type="button"
-                @click="includeSharedSpace = !includeSharedSpace"
-                class="px-2 py-0.5 rounded-full text-xs border transition-colors"
-                :class="
-                  includeSharedSpace
-                    ? 'bg-sky-50 dark:bg-sky-950/50 border-sky-400 text-sky-700 dark:text-sky-300 font-medium'
-                    : 'border-slate-200 dark:border-slate-700 text-slate-500'
-                "
+                <span>@{{ chip.label }}</span>
+                <button @click="removeScopeChip(chip)" class="hover:text-rose-500 ml-0.5">×</button>
+              </span>
+              <span
+                v-for="att in pendingAttachments"
+                :key="att.id"
+                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700"
               >
-                @共享空间
-              </button>
+                <Paperclip class="w-3 h-3 text-slate-400" />
+                <span class="max-w-[180px] truncate">{{ att.filename }}</span>
+                <button @click="removeAttachment(att.id)" class="hover:text-rose-500">×</button>
+              </span>
             </div>
 
-            <!-- Thinking Dropdown + Send -->
-            <div class="flex items-center gap-2 relative">
-              <button
-                type="button"
-                @click="showThinkingMenu = !showThinkingMenu"
-                class="px-3 py-1.5 rounded-lg border text-xs font-medium transition-all flex items-center gap-1.5"
-                :class="
-                  store.reasoningEffort !== 'none'
-                    ? 'bg-violet-50 dark:bg-violet-950/60 border-violet-400 dark:border-violet-600 text-violet-700 dark:text-violet-300'
-                    : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-500 hover:border-slate-400'
-                "
-              >
-                <Brain class="w-3.5 h-3.5" />
-                <span>Thinking: {{ effortLabel(store.reasoningEffort) }}</span>
-                <ChevronDown class="w-3.5 h-3.5 opacity-70" />
-              </button>
+            <textarea
+              v-model="inputText"
+              rows="3"
+              placeholder="输入问题，或使用 @ 指定查询范围..."
+              @keydown.enter.exact.prevent="sendMessage"
+              class="w-full px-4 pt-3.5 pb-2 bg-transparent resize-none focus:outline-none text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+            />
 
-              <div
-                v-if="showThinkingMenu"
-                class="absolute right-16 bottom-11 z-40 w-56 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-1.5 space-y-0.5 text-xs"
-              >
-                <div class="px-2.5 py-1 text-[11px] font-semibold text-slate-400">自主推理 Thinking 强度</div>
+            <!-- Composer Bottom Bar: Left [✦ 智能体 ▾] [📎 上传附件] [@] | Right [Thinking ▾] [发送] -->
+            <div class="px-3 pb-2.5 pt-1 flex items-center justify-between gap-2 relative">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <!-- 1. Agent Selector (Left of Attachment) -->
+                <div class="relative">
+                  <button
+                    type="button"
+                    @click.stop="togglePopover('agent')"
+                    class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/70 hover:border-indigo-400 text-xs font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition-colors"
+                  >
+                    <span>{{ currentAgent?.icon || '✦' }}</span>
+                    <span class="max-w-[140px] truncate">{{ currentAgent?.name || '通用助手' }}</span>
+                    <ChevronDown class="w-3.5 h-3.5 text-slate-400" />
+                  </button>
+                </div>
+
+                <!-- 2. Upload Attachment -->
                 <button
-                  v-for="opt in thinkingOptions"
-                  :key="opt.value"
                   type="button"
-                  @click="selectEffort(opt.value)"
-                  class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition-colors"
-                  :class="
-                    store.reasoningEffort === opt.value
-                      ? 'bg-violet-50 dark:bg-violet-950/70 text-violet-700 dark:text-violet-300 font-semibold'
-                      : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
-                  "
+                  @click="triggerFilePicker"
+                  :disabled="uploadingFile"
+                  class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                  title="支持 PDF / DOCX / XLSX / PPTX / MD / TXT / CSV / JSON / PNG / JPG"
                 >
-                  <div>
-                    <div>{{ opt.label }}</div>
-                    <div class="text-[10px] text-slate-400 font-normal">{{ opt.desc }}</div>
-                  </div>
-                  <span v-if="store.reasoningEffort === opt.value" class="text-violet-600">✓</span>
+                  <Paperclip class="w-3.5 h-3.5" />
+                  <span>{{ uploadingFile ? '解析中...' : '上传附件' }}</span>
+                </button>
+
+                <!-- 3. Strictly '@' Button (Right of Attachment, NO '范围' text!) -->
+                <button
+                  type="button"
+                  @click.stop="togglePopover('scope')"
+                  class="h-8 w-8 rounded-lg border text-sm font-semibold flex items-center justify-center transition-colors"
+                  :class="
+                    scopeChips.length || openPopover === 'scope'
+                      ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 text-slate-600 dark:text-slate-300'
+                  "
+                  title="选择共享空间 / 知识库 / 文件夹 / 文件"
+                >
+                  @
                 </button>
               </div>
 
-              <button
-                :disabled="sending || !draft.trim()"
-                @click="send"
-                class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-500 disabled:opacity-45 transition-colors flex items-center gap-1.5"
+              <div class="flex items-center gap-1.5">
+                <!-- Thinking Level Selector -->
+                <select
+                  :value="store.reasoningEffort"
+                  @change="onEffortChange"
+                  class="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent text-xs text-slate-600 dark:text-slate-300 focus:outline-none focus:border-indigo-400"
+                  title="思考深度"
+                >
+                  <option value="none">Thinking: 关闭</option>
+                  <option value="auto">Thinking: 自动</option>
+                  <option value="minimal">Thinking: 极简</option>
+                  <option value="low">Thinking: 轻量</option>
+                  <option value="medium">Thinking: 均衡</option>
+                  <option value="high">Thinking: 深度</option>
+                  <option value="max">Thinking: 极致</option>
+                </select>
+
+                <!-- Send / Stop -->
+                <button
+                  v-if="isStreaming"
+                  type="button"
+                  @click="stopGeneration"
+                  class="h-8 px-3.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium flex items-center gap-1.5 hover:opacity-90"
+                >
+                  <Square class="w-3 h-3 fill-current" />
+                  <span>停止</span>
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  @click="sendMessage"
+                  :disabled="!inputText.trim() && !pendingAttachments.length"
+                  class="h-8 px-3.5 rounded-lg bg-indigo-600 text-white text-xs font-medium flex items-center gap-1.5 hover:bg-indigo-500 disabled:opacity-40 transition-colors"
+                >
+                  <ArrowUp class="w-3.5 h-3.5" />
+                  <span>发送</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Active Conversation Thread (Widened max-w-5xl) -->
+      <div v-else class="max-w-5xl mx-auto px-4 sm:px-8 py-6 space-y-6 pb-8">
+        <template v-for="msg in activeMessages" :key="msg.id">
+          <!-- Compaction Divider -->
+          <div v-if="msg.role === 'compaction'" class="flex items-center gap-3 py-1">
+            <div class="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+            <span class="text-[11px] text-slate-400 px-2">
+              已归档 {{ msg.compactionMeta?.compactedCount || 0 }} 条历史消息并生成上下文摘要
+            </span>
+            <div class="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+          </div>
+
+          <!-- User Message -->
+          <div v-else-if="msg.role === 'user'" class="flex justify-end">
+            <div class="max-w-[82%] space-y-2">
+              <div v-if="msg.attachments?.length" class="flex flex-wrap justify-end gap-1.5">
+                <span
+                  v-for="att in msg.attachments"
+                  :key="att.id"
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700"
+                >
+                  <Paperclip class="w-3 h-3" />
+                  <span class="max-w-[180px] truncate">{{ att.filename }}</span>
+                </span>
+              </div>
+              <div class="px-4 py-3 rounded-2xl rounded-tr-sm bg-indigo-600 text-white text-sm leading-relaxed whitespace-pre-wrap shadow-xs">
+                {{ msg.text }}
+              </div>
+            </div>
+          </div>
+
+          <!-- Assistant Message -->
+          <div v-else class="flex items-start gap-3">
+            <div
+              class="w-7 h-7 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-sm flex-shrink-0 mt-0.5"
+            >
+              {{ currentAgent?.icon || '✦' }}
+            </div>
+            <div class="flex-1 min-w-0 space-y-2.5">
+              <!-- Collapsible Thinking Block -->
+              <details
+                v-if="msg.thinking"
+                class="group rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 text-xs"
               >
-                <Send class="w-3.5 h-3.5" />
+                <summary class="px-3 py-2 cursor-pointer text-slate-500 dark:text-slate-400 select-none flex items-center gap-1.5">
+                  <Sparkles class="w-3.5 h-3.5 text-indigo-500" />
+                  <span>思考过程</span>
+                </summary>
+                <div class="px-3 pb-3 pt-1 text-slate-500 dark:text-slate-400 whitespace-pre-wrap leading-relaxed border-t border-slate-100 dark:border-slate-800/80">
+                  {{ msg.thinking }}
+                </div>
+              </details>
+
+              <!-- Collapsible Execution Steps (Calm, minimal) -->
+              <details
+                v-if="msg.steps?.length"
+                class="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900/60 text-xs"
+              >
+                <summary class="px-3 py-2 cursor-pointer text-slate-500 dark:text-slate-400 select-none flex items-center gap-1.5">
+                  <Wrench class="w-3.5 h-3.5 text-slate-400" />
+                  <span>执行过程（{{ msg.steps.length }} 步）</span>
+                </summary>
+                <div class="px-3 pb-2.5 pt-1 space-y-1.5 border-t border-slate-100 dark:border-slate-800/80">
+                  <div v-for="(s, idx) in msg.steps" :key="idx" class="flex items-start gap-2 text-slate-600 dark:text-slate-300">
+                    <span class="text-indigo-500 font-mono text-[11px] mt-0.5">{{ idx + 1 }}.</span>
+                    <div class="min-w-0">
+                      <span class="font-medium">{{ s.label }}</span>
+                      <span v-if="s.detail" class="text-slate-400 ml-1.5">{{ s.detail }}</span>
+                    </div>
+                  </div>
+                </div>
+              </details>
+
+              <!-- Main Answer Text -->
+              <div class="text-sm leading-7 text-slate-800 dark:text-slate-100 whitespace-pre-wrap break-words">
+                {{ msg.text || (isStreaming && msg.id === streamingMsgId ? '...' : '') }}
+              </div>
+
+              <!-- Gentle Degradation / Notice Banner (only if triggered) -->
+              <div
+                v-if="msg.degradedReason"
+                class="px-3 py-2 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/60 text-xs text-amber-800 dark:text-amber-200"
+              >
+                {{ msg.degradedReason }}
+              </div>
+
+              <!-- Pending Approval Inline Card (Persisted, No Auto-Timeout) -->
+              <div
+                v-if="msg.pendingApproval && msg.pendingApproval.status === 'waiting_approval'"
+                class="p-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-950/30 space-y-3 text-xs"
+              >
+                <div class="flex items-start justify-between gap-2">
+                  <div>
+                    <div class="font-semibold text-sm text-amber-900 dark:text-amber-200">
+                      需要您的确认才能继续执行工具
+                    </div>
+                    <div class="text-amber-800/80 dark:text-amber-300/80 mt-0.5">
+                      工具：<strong>{{ msg.pendingApproval.serverName }} / {{ msg.pendingApproval.toolName }}</strong>
+                      · 风险等级：{{ riskLabel(msg.pendingApproval.riskLevel) }}
+                    </div>
+                  </div>
+                </div>
+                <pre class="p-2.5 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-amber-200/80 dark:border-amber-900 font-mono text-[11px] overflow-x-auto text-slate-700 dark:text-slate-300">{{ JSON.stringify(msg.pendingApproval.sanitizedArgs, null, 2) }}</pre>
+                <div class="flex items-center gap-2">
+                  <button
+                    @click="handleApproval(msg.pendingApproval!, 'approved')"
+                    :disabled="resolvingApprovalId === msg.pendingApproval.id"
+                    class="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    批准执行
+                  </button>
+                  <button
+                    @click="handleApproval(msg.pendingApproval!, 'rejected')"
+                    :disabled="resolvingApprovalId === msg.pendingApproval.id"
+                    class="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-rose-400 disabled:opacity-50"
+                  >
+                    拒绝
+                  </button>
+                </div>
+              </div>
+
+              <!-- Clean Citations -->
+              <div v-if="msg.citations?.length" class="pt-1 space-y-1.5">
+                <div class="flex flex-wrap gap-1.5">
+                  <button
+                    v-for="c in msg.citations"
+                    :key="c.idx"
+                    type="button"
+                    @click="toggleCitation(msg.id, c.idx)"
+                    class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition-colors"
+                    :class="
+                      expandedCitationKey === `${msg.id}-${c.idx}`
+                        ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-indigo-400'
+                    "
+                  >
+                    <span class="font-mono text-[11px] text-indigo-600 dark:text-indigo-400">[{{ c.idx }}]</span>
+                    <span class="max-w-[200px] truncate">{{ c.title }}</span>
+                  </button>
+                </div>
+                <div
+                  v-for="c in msg.citations"
+                  :key="`exp-${c.idx}`"
+                  v-show="expandedCitationKey === `${msg.id}-${c.idx}`"
+                  class="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 text-xs space-y-1"
+                >
+                  <div class="flex items-center justify-between gap-2 text-slate-500">
+                    <span class="font-medium text-slate-700 dark:text-slate-200">{{ c.title }} · {{ c.page }}</span>
+                    <span>{{ c.source }}</span>
+                  </div>
+                  <p class="text-slate-600 dark:text-slate-300 leading-relaxed">{{ c.snippet }}</p>
+                  <div v-if="c.dlpNotice" class="text-[11px] text-amber-600 dark:text-amber-400">{{ c.dlpNotice }}</div>
+                </div>
+              </div>
+
+              <!-- Subtle Message Actions -->
+              <div v-if="msg.text && msg.id !== streamingMsgId" class="flex items-center gap-3 pt-0.5 text-[11px] text-slate-400">
+                <button @click="copyText(msg.text)" class="hover:text-slate-600 dark:hover:text-slate-200">复制</button>
+                <button
+                  v-if="store.activeSession?.persisted"
+                  @click="pinMessageFact(msg.text)"
+                  class="hover:text-indigo-600 dark:hover:text-indigo-400"
+                >
+                  固定为事实
+                </button>
+                <button @click="saveToMemory(msg)" class="hover:text-indigo-600 dark:hover:text-indigo-400">
+                  存入记忆
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <!-- Bottom Docked Composer (when conversation has messages) -->
+    <div v-if="activeMessages.length" class="flex-shrink-0 px-4 sm:px-8 pb-4 pt-2 bg-gradient-to-t from-slate-50 via-slate-50/95 to-transparent dark:from-slate-950 dark:via-slate-950/95">
+      <div class="max-w-5xl mx-auto">
+        <div
+          class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm focus-within:border-indigo-400 dark:focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/10 transition-all"
+        >
+          <!-- Selected @ Scope Chips + Attachment Chips -->
+          <div v-if="scopeChips.length || pendingAttachments.length" class="px-4 pt-2.5 flex flex-wrap gap-1.5">
+            <span
+              v-for="chip in scopeChips"
+              :key="chip.key"
+              class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800"
+            >
+              <span>@{{ chip.label }}</span>
+              <button @click="removeScopeChip(chip)" class="hover:text-rose-500 ml-0.5">×</button>
+            </span>
+            <span
+              v-for="att in pendingAttachments"
+              :key="att.id"
+              class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700"
+            >
+              <Paperclip class="w-3 h-3 text-slate-400" />
+              <span class="max-w-[180px] truncate">{{ att.filename }}</span>
+              <button @click="removeAttachment(att.id)" class="hover:text-rose-500">×</button>
+            </span>
+          </div>
+
+          <textarea
+            v-model="inputText"
+            rows="2"
+            placeholder="继续提问，或点击 @ 指定查询范围..."
+            @keydown.enter.exact.prevent="sendMessage"
+            class="w-full px-4 pt-3 pb-1.5 bg-transparent resize-none focus:outline-none text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+          />
+
+          <!-- Bottom Bar -->
+          <div class="px-3 pb-2.5 pt-1 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <!-- 1. Agent Selector -->
+              <button
+                type="button"
+                @click.stop="togglePopover('agent')"
+                class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/70 hover:border-indigo-400 text-xs font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition-colors"
+              >
+                <span>{{ currentAgent?.icon || '✦' }}</span>
+                <span class="max-w-[140px] truncate">{{ currentAgent?.name || '通用助手' }}</span>
+                <ChevronDown class="w-3.5 h-3.5 text-slate-400" />
+              </button>
+
+              <!-- 2. Upload Attachment -->
+              <button
+                type="button"
+                @click="triggerFilePicker"
+                :disabled="uploadingFile"
+                class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-1.5 transition-colors disabled:opacity-50"
+              >
+                <Paperclip class="w-3.5 h-3.5" />
+                <span>{{ uploadingFile ? '解析中...' : '上传附件' }}</span>
+              </button>
+
+              <!-- 3. Strictly '@' Button (NO '范围' text!) -->
+              <button
+                type="button"
+                @click.stop="togglePopover('scope')"
+                class="h-8 w-8 rounded-lg border text-sm font-semibold flex items-center justify-center transition-colors"
+                :class="
+                  scopeChips.length || openPopover === 'scope'
+                    ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 text-slate-600 dark:text-slate-300'
+                "
+                title="选择共享空间 / 知识库 / 文件夹 / 文件"
+              >
+                @
+              </button>
+
+              <!-- Quiet Session Facts & Compact Drawer Trigger -->
+              <button
+                v-if="store.activeSession?.persisted"
+                type="button"
+                @click.stop="togglePopover('session')"
+                class="h-8 px-2 rounded-lg text-xs text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1"
+                title="会话固定事实与整理上下文"
+              >
+                <Pin class="w-3.5 h-3.5" />
+                <span v-if="store.activeSession.pinnedFacts.length">{{ store.activeSession.pinnedFacts.length }}</span>
+              </button>
+            </div>
+
+            <div class="flex items-center gap-1.5">
+              <select
+                :value="store.reasoningEffort"
+                @change="onEffortChange"
+                class="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent text-xs text-slate-600 dark:text-slate-300 focus:outline-none focus:border-indigo-400"
+              >
+                <option value="none">Thinking: 关闭</option>
+                <option value="auto">Thinking: 自动</option>
+                <option value="minimal">Thinking: 极简</option>
+                <option value="low">Thinking: 轻量</option>
+                <option value="medium">Thinking: 均衡</option>
+                <option value="high">Thinking: 深度</option>
+                <option value="max">Thinking: 极致</option>
+              </select>
+
+              <button
+                v-if="isStreaming"
+                type="button"
+                @click="stopGeneration"
+                class="h-8 px-3.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium flex items-center gap-1.5 hover:opacity-90"
+              >
+                <Square class="w-3 h-3 fill-current" />
+                <span>停止</span>
+              </button>
+              <button
+                v-else
+                type="button"
+                @click="sendMessage"
+                :disabled="!inputText.trim() && !pendingAttachments.length"
+                class="h-8 px-3.5 rounded-lg bg-indigo-600 text-white text-xs font-medium flex items-center gap-1.5 hover:bg-indigo-500 disabled:opacity-40 transition-colors"
+              >
+                <ArrowUp class="w-3.5 h-3.5" />
                 <span>发送</span>
               </button>
             </div>
@@ -104,702 +441,690 @@
       </div>
     </div>
 
-    <!-- ==================== ACTIVE CONVERSATION VIEW ==================== -->
-    <template v-else>
-      <!-- Minimal Context & Memory Status Bar (Only shown once chatting begins) -->
-      <div class="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-200 dark:border-slate-800 relative">
-        <button
-          @click="goSettings('memory')"
-          class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition-colors"
-          :class="
-            store.longTermMemory.enabled
-              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-          "
-        >
-          <Database class="w-3.5 h-3.5" />
-          <span>
-            {{
-              store.longTermMemory.enabled
-                ? `长期记忆: 有效 ${activeMemories.length} 条`
-                : '记忆隔离: 互不干扰'
-            }}
-          </span>
-        </button>
+    <!-- Hidden File Input for Multi-Format Attachments -->
+    <input
+      ref="fileInputRef"
+      type="file"
+      multiple
+      accept=".pdf,.docx,.xlsx,.pptx,.md,.txt,.csv,.json,.png,.jpg,.jpeg,.webp"
+      class="hidden"
+      @change="onFilesSelected"
+    />
 
-        <!-- Right: Context Budget Meter -->
-        <div class="flex items-center gap-2 relative">
+    <!-- ==================== FLOATING POPOVER: AGENT SELECTOR ==================== -->
+    <div
+      v-if="openPopover === 'agent'"
+      @click.stop
+      class="fixed inset-0 z-40 flex items-end sm:items-center justify-center p-4 bg-black/20"
+      @mousedown.self="openPopover = null"
+    >
+      <div class="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+        <div class="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <span class="text-sm font-semibold">选择智能体</span>
           <button
-            @click="toggleContextPopover"
-            class="flex items-center gap-2 px-2.5 py-1 rounded-lg border bg-white dark:bg-slate-900 text-xs transition-colors"
+            @click="goManageAgents"
+            class="text-xs text-indigo-600 dark:text-indigo-400 hover:underline"
+          >
+            管理智能体 →
+          </button>
+        </div>
+        <div class="max-h-80 overflow-y-auto subtle-scroll p-2 space-y-1">
+          <button
+            v-for="ag in enabledAgents"
+            :key="ag.id"
+            @click="selectAgent(ag.id)"
+            class="w-full text-left px-3 py-2.5 rounded-xl transition-colors flex items-start gap-2.5"
             :class="
-              ctxBudget.status === 'critical'
-                ? 'border-rose-400 text-rose-600 dark:text-rose-400'
-                : ctxBudget.status === 'warning'
-                  ? 'border-amber-400 text-amber-600 dark:text-amber-400'
-                  : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-indigo-500'
+              ag.id === store.activeAgentId
+                ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-200'
+                : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
             "
           >
-            <Gauge class="w-3.5 h-3.5" />
-            <span class="font-mono">
-              {{ formatTokenCount(calibratedUsedTokens) }} / {{ formatTokenCount(ctxBudget.effectiveInputLimit) }}
-            </span>
-            <div class="w-14 h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
-              <div
-                class="h-full rounded-full transition-all duration-300"
-                :class="
-                  ctxBudget.status === 'critical'
-                    ? 'bg-rose-500'
-                    : ctxBudget.status === 'warning'
-                      ? 'bg-amber-500'
-                      : 'bg-indigo-500'
-                "
-                :style="{ width: `${Math.min(100, ctxBudget.percentDisplay)}%` }"
-              />
-            </div>
-            <span class="font-mono text-[11px]">{{ ctxBudget.percentDisplay }}%</span>
-          </button>
-
-          <!-- Context Breakdown Popover -->
-          <div
-            v-if="showContextPopover"
-            class="absolute right-0 top-10 z-30 w-80 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-4 space-y-3 text-xs"
-          >
-            <div class="flex items-center justify-between">
-              <span class="font-semibold text-sm">单槽上下文窗口预算</span>
-              <span class="font-mono text-slate-500">{{ formatTokenCount(ctxBudget.totalContextWindow) }}/slot</span>
-            </div>
-
-            <div class="h-2.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex">
-              <div class="bg-slate-400 h-full" :style="{ width: barPct(ctxBudget.systemTokens) }" />
-              <div class="bg-emerald-500 h-full" :style="{ width: barPct(ctxBudget.memoryTokens) }" />
-              <div class="bg-purple-500 h-full" :style="{ width: barPct(ctxBudget.compactedSummaryTokens) }" />
-              <div class="bg-sky-500 h-full" :style="{ width: barPct(ctxBudget.ragTokens) }" />
-              <div class="bg-indigo-500 h-full" :style="{ width: barPct(ctxBudget.historyTokens + ctxBudget.draftTokens) }" />
-              <div class="bg-amber-400/70 h-full ml-auto" :style="{ width: barPct(ctxBudget.outputReserveTokens + ctxBudget.thinkingReserveTokens) }" />
-            </div>
-
-            <div class="space-y-1.5 text-[11px]">
-              <div class="flex justify-between">
-                <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-slate-400" />系统提示词</span>
-                <span class="font-mono">{{ ctxBudget.systemTokens }} tok</span>
-              </div>
-              <div class="flex justify-between">
-                <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-emerald-500" />已校验长期记忆</span>
-                <span class="font-mono">{{ ctxBudget.memoryTokens }} tok</span>
-              </div>
-              <div class="flex justify-between">
-                <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-purple-500" />上下文压缩检查点</span>
-                <span class="font-mono">{{ ctxBudget.compactedSummaryTokens }} tok</span>
-              </div>
-              <div class="flex justify-between">
-                <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-sky-500" />已授权引用片段</span>
-                <span class="font-mono">{{ ctxBudget.ragTokens }} tok</span>
-              </div>
-              <div class="flex justify-between">
-                <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-indigo-500" />历史对话 + 待发送</span>
-                <span class="font-mono">{{ ctxBudget.historyTokens + ctxBudget.draftTokens }} tok</span>
-              </div>
-              <div class="flex justify-between pt-1 border-t border-slate-100 dark:border-slate-800">
-                <span class="flex items-center gap-1.5 text-slate-500"><i class="w-2 h-2 rounded-full bg-amber-400" />输出 + Thinking 预留</span>
-                <span class="font-mono">{{ ctxBudget.outputReserveTokens }} + {{ ctxBudget.thinkingReserveTokens }} tok</span>
-              </div>
-              <div v-if="exactServerTokens !== null" class="flex justify-between text-sky-600 dark:text-sky-400 pt-1">
-                <span>服务端精确计数</span>
-                <span class="font-mono">{{ exactServerTokens }} tok ({{ exactMethod }})</span>
-              </div>
-            </div>
-
-            <div class="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
-              <span class="text-[11px] text-slate-500">
-                自动压缩阈值：{{ Math.round(store.contextPolicy.autoCompactThreshold * 100) }}%
-              </span>
-              <button
-                :disabled="compacting"
-                @click="runCompaction(false)"
-                class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 disabled:opacity-50 flex items-center gap-1"
-              >
-                <Minimize2 class="w-3 h-3" />
-                <span>{{ compacting ? '压缩中...' : '立即压缩上下文' }}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Messages Feed -->
-      <div ref="scrollBox" class="flex-1 overflow-y-auto subtle-scroll space-y-5 pr-1 pb-4">
-        <div v-for="(m, idx) in activeMessages" :key="m.id">
-          <!-- Compaction Banner -->
-          <div v-if="m.role === 'compaction' && m.compactionMeta" class="my-2">
-            <details class="rounded-xl border border-purple-200 dark:border-purple-800/80 bg-purple-50/60 dark:bg-purple-950/30 text-xs overflow-hidden">
-              <summary class="px-3.5 py-2 cursor-pointer flex items-center justify-between text-purple-700 dark:text-purple-300 font-medium select-none">
-                <span class="flex items-center gap-1.5">
-                  <Minimize2 class="w-3.5 h-3.5" />
-                  <span>
-                    上下文已压缩：归档 {{ m.compactionMeta.compactedCount }} 条早期消息，节省 {{ m.compactionMeta.savedTokens }} tokens
-                  </span>
+            <span class="text-lg leading-none mt-0.5">{{ ag.icon || '✦' }}</span>
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5">
+                <span class="text-xs font-semibold truncate">{{ ag.name }}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">
+                  {{ ag.visibility === 'private' ? '仅本人' : '本部门' }}
                 </span>
-                <span class="text-[11px] opacity-80">查看检查点摘要</span>
-              </summary>
-              <div class="px-3.5 py-2.5 border-t border-purple-200/70 dark:border-purple-800/60 whitespace-pre-wrap text-slate-700 dark:text-slate-300 leading-relaxed">
-                {{ m.compactionMeta.summary }}
               </div>
-            </details>
-          </div>
-
-          <!-- User -->
-          <div v-else-if="m.role === 'user'" class="flex justify-end">
-            <div class="max-w-[82%] px-4 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white text-sm leading-relaxed shadow-sm">
-              {{ m.text }}
-            </div>
-          </div>
-
-          <!-- Assistant -->
-          <div v-else class="flex items-start gap-3">
-            <div class="w-7 h-7 rounded-lg bg-indigo-600/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center text-xs font-bold flex-shrink-0 mt-0.5">
-              w
-            </div>
-            <div class="flex-1 min-w-0 space-y-2">
-              <!-- Collapsible Thinking -->
-              <details
-                v-if="m.thinking"
-                class="rounded-xl border border-violet-200 dark:border-violet-800/70 bg-violet-50/50 dark:bg-violet-950/25 text-xs overflow-hidden"
-              >
-                <summary class="px-3.5 py-2 cursor-pointer font-medium text-violet-700 dark:text-violet-300 flex items-center justify-between select-none">
-                  <span class="flex items-center gap-1.5">
-                    <Brain class="w-3.5 h-3.5" />
-                    <span>自主推理过程 (Thinking)</span>
-                  </span>
-                  <span class="text-[11px] opacity-80">展开/收起</span>
-                </summary>
-                <div class="px-3.5 pb-2.5 pt-1.5 border-t border-violet-200/60 dark:border-violet-800/50 whitespace-pre-wrap text-slate-600 dark:text-slate-300 leading-relaxed font-mono text-[11px]">
-                  {{ m.thinking }}
-                </div>
-              </details>
-
-              <!-- Retrieval Steps -->
-              <details
-                v-if="m.steps?.length"
-                class="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs overflow-hidden"
-              >
-                <summary class="px-3.5 py-2 cursor-pointer font-medium text-slate-500 flex items-center justify-between select-none">
-                  <span>✓ 已完成 {{ m.steps.length }} 步权限校验与知识检索</span>
-                  <span class="text-indigo-600 dark:text-indigo-400">查看链路</span>
-                </summary>
-                <div class="px-3.5 pb-2.5 pt-1.5 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
-                  <div v-for="(s, si) in m.steps" :key="si" class="flex items-start gap-2">
-                    <span class="text-emerald-500">●</span>
-                    <div>
-                      <span class="font-medium text-slate-800 dark:text-slate-200">{{ s.label }}：</span>
-                      <span class="text-slate-500 dark:text-slate-400">{{ s.detail }}</span>
-                    </div>
-                  </div>
-                </div>
-              </details>
-
-              <!-- Answer Body -->
-              <div class="p-4 rounded-2xl rounded-tl-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm leading-relaxed shadow-xs">
-                <div class="whitespace-pre-wrap text-slate-800 dark:text-slate-100">{{ m.text }}</div>
-
-                <!-- Citations -->
-                <div v-if="m.citations?.length" class="pt-3 mt-3 border-t border-slate-100 dark:border-slate-800">
-                  <div class="text-xs text-slate-500 mb-2 font-medium">引用来源：</div>
-                  <div class="flex flex-wrap gap-2">
-                    <button
-                      v-for="(c, ci) in m.citations"
-                      :key="ci"
-                      @click="toggleCitation(`${idx}-${ci}`)"
-                      class="px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5"
-                      :class="
-                        activeCitation === `${idx}-${ci}`
-                          ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-400 text-indigo-700 dark:text-indigo-300'
-                          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-slate-700 dark:text-slate-300 hover:border-indigo-400'
-                      "
-                    >
-                      <span class="font-bold">[{{ c.idx }}]</span>
-                      <span class="truncate max-w-[190px]">{{ c.title }}</span>
-                      <span v-if="c.isCrossDeptShare" class="px-1.5 py-0.2 rounded bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 text-[10px]">
-                        跨部门共享
-                      </span>
-                      <span v-if="c.dlpNotice" class="px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 text-[10px]">
-                        DLP
-                      </span>
-                    </button>
-                  </div>
-
-                  <div
-                    v-for="(c, ci) in m.citations"
-                    :key="`preview-${ci}`"
-                    v-show="activeCitation === `${idx}-${ci}`"
-                    class="mt-2.5 p-3 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-indigo-200 dark:border-indigo-900 text-xs space-y-1.5"
-                  >
-                    <div class="flex flex-wrap items-center justify-between gap-2 font-medium text-slate-800 dark:text-slate-200">
-                      <span>[{{ c.idx }}] {{ c.title }} ({{ c.page }})</span>
-                      <div class="flex flex-wrap items-center gap-1.5">
-                        <span v-if="c.vectorScore !== undefined" class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px] text-slate-600 dark:text-slate-300">
-                          Vec {{ c.vectorScore }} · BM25 {{ c.bm25Score }}{{ c.rerankScore !== undefined ? ` · Rerank ${c.rerankScore}` : '' }}
-                        </span>
-                        <span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300">
-                          {{ c.source }}
-                        </span>
-                        <span v-if="c.dlpNotice" class="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-                          🛡 {{ c.dlpNotice }}
-                        </span>
-                      </div>
-                    </div>
-                    <p class="text-slate-600 dark:text-slate-400 leading-relaxed">“{{ c.snippet }}”</p>
-                  </div>
-                </div>
-
-                <!-- Save to Memory -->
-                <div v-if="store.longTermMemory.enabled" class="pt-2.5 mt-2.5 border-t border-slate-100 dark:border-slate-800 flex justify-end">
-                  <button
-                    @click="saveAnswerToMemory(m)"
-                    class="text-[11px] text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 flex items-center gap-1 transition-colors"
-                  >
-                    <BookmarkPlus class="w-3.5 h-3.5" />
-                    <span>沉淀至个人长期记忆</span>
-                  </button>
-                </div>
+              <div class="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                {{ ag.description || '企业知识与工具智能体' }}
               </div>
             </div>
-          </div>
-        </div>
-
-        <div v-if="sending" class="flex items-center gap-2 text-xs text-slate-500 pl-10">
-          <Loader2 class="w-3.5 h-3.5 animate-spin text-indigo-600" />
-          <span>正在思考与检索...</span>
+          </button>
         </div>
       </div>
+    </div>
 
-      <!-- Bottom Docked Composer -->
-      <div class="pt-2 flex-shrink-0">
-        <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 shadow-sm focus-within:border-indigo-500 transition-colors space-y-2.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <button
-                v-for="kb in store.kbs"
-                :key="kb.id"
-                type="button"
-                @click="toggleKb(kb.id)"
-                class="px-2 py-0.5 rounded-full text-xs border transition-colors"
-                :class="
-                  selectedKbIds.includes(kb.id)
-                    ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-400 text-indigo-700 dark:text-indigo-300 font-medium'
-                    : 'border-slate-200 dark:border-slate-700 text-slate-500 hover:border-slate-400'
-                "
-              >
-                @{{ kb.name }}
-              </button>
-              <button
-                type="button"
-                @click="includeSharedSpace = !includeSharedSpace"
-                class="px-2 py-0.5 rounded-full text-xs border transition-colors"
-                :class="
-                  includeSharedSpace
-                    ? 'bg-sky-50 dark:bg-sky-950/50 border-sky-400 text-sky-700 dark:text-sky-300 font-medium'
-                    : 'border-slate-200 dark:border-slate-700 text-slate-500'
-                "
-              >
-                @共享空间
-              </button>
-            </div>
-            <span v-if="ctxBudget.status === 'critical'" class="text-[11px] text-rose-600 dark:text-rose-400 font-medium">
-              ⚠ 上下文接近上限，发送时自动压缩
-            </span>
+    <!-- ==================== FLOATING POPOVER: '@' SCOPE PICKER ==================== -->
+    <div
+      v-if="openPopover === 'scope'"
+      @click.stop
+      class="fixed inset-0 z-40 flex items-end sm:items-center justify-center p-4 bg-black/20"
+      @mousedown.self="openPopover = null"
+    >
+      <div class="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+        <div class="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1 text-xs">
+            <button
+              v-for="t in scopeTabs"
+              :key="t.key"
+              @click="scopeTab = t.key"
+              class="px-2.5 py-1 rounded-lg font-medium transition-colors"
+              :class="scopeTab === t.key ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'"
+            >
+              {{ t.label }}
+            </button>
           </div>
+          <button v-if="scopeChips.length" @click="clearScope" class="text-xs text-slate-400 hover:text-rose-500">清空</button>
+        </div>
 
-          <textarea
-            v-model="draft"
-            rows="2"
-            placeholder="继续提问..."
-            @keydown.enter.exact.prevent="send"
-            class="w-full bg-transparent text-sm text-slate-800 dark:text-slate-100 resize-none focus:outline-none placeholder:text-slate-400"
+        <div class="p-3 border-b border-slate-100 dark:border-slate-800">
+          <input
+            v-model="scopeSearch"
+            placeholder="搜索名称..."
+            class="w-full px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs focus:outline-none focus:border-indigo-400"
           />
+        </div>
 
-          <!-- Bottom Action Bar -->
-          <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-            <div class="text-[11px] text-slate-400 font-mono flex items-center gap-2">
-              <span>+{{ ctxBudget.draftTokens }} tok</span>
-              <span v-if="store.activeSession.compactedSummary" class="text-purple-500">· 已含压缩检查点</span>
-            </div>
-
-            <div class="flex items-center gap-2 relative">
-              <button
-                type="button"
-                @click="showThinkingMenu = !showThinkingMenu"
-                class="px-3 py-1.5 rounded-lg border text-xs font-medium transition-all flex items-center gap-1.5"
-                :class="
-                  store.reasoningEffort !== 'none'
-                    ? 'bg-violet-50 dark:bg-violet-950/60 border-violet-400 dark:border-violet-600 text-violet-700 dark:text-violet-300'
-                    : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-500 hover:border-slate-400'
-                "
-              >
-                <Brain class="w-3.5 h-3.5" />
-                <span>Thinking: {{ effortLabel(store.reasoningEffort) }}</span>
-                <ChevronDown class="w-3.5 h-3.5 opacity-70" />
-              </button>
-
-              <div
-                v-if="showThinkingMenu"
-                class="absolute right-16 bottom-11 z-40 w-56 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-1.5 space-y-0.5 text-xs"
-              >
-                <div class="px-2.5 py-1 text-[11px] font-semibold text-slate-400">自主推理 Thinking 强度</div>
-                <button
-                  v-for="opt in thinkingOptions"
-                  :key="opt.value"
-                  type="button"
-                  @click="selectEffort(opt.value)"
-                  class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition-colors"
-                  :class="
-                    store.reasoningEffort === opt.value
-                      ? 'bg-violet-50 dark:bg-violet-950/70 text-violet-700 dark:text-violet-300 font-semibold'
-                      : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
-                  "
-                >
-                  <div>
-                    <div>{{ opt.label }}</div>
-                    <div class="text-[10px] text-slate-400 font-normal">{{ opt.desc }}</div>
-                  </div>
-                  <span v-if="store.reasoningEffort === opt.value" class="text-violet-600">✓</span>
-                </button>
+        <div class="max-h-72 overflow-y-auto subtle-scroll p-2 space-y-1 text-xs">
+          <!-- Tab: Shared Space -->
+          <template v-if="scopeTab === 'shared'">
+            <label class="flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer">
+              <div class="flex items-center gap-2">
+                <input type="checkbox" v-model="scopeSelection.includeSharedSpace" class="accent-indigo-600" />
+                <span class="font-medium">全部跨部门共享空间</span>
               </div>
+              <span class="text-slate-400">{{ store.scopeOptions.sharedDocs.length }} 份文档</span>
+            </label>
+            <label
+              v-for="sd in filteredSharedDocs"
+              :key="sd.id"
+              class="flex items-center justify-between px-3 py-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <input type="checkbox" :value="sd.id" v-model="scopeSelection.docIds" class="accent-indigo-600" />
+                <span class="truncate">{{ sd.name }}</span>
+              </div>
+              <span class="text-[11px] text-slate-400 flex-shrink-0">{{ store.deptName(sd.ownerDeptId) }}</span>
+            </label>
+            <div v-if="!filteredSharedDocs.length" class="py-6 text-center text-slate-400">暂无跨部门共享文档</div>
+          </template>
 
-              <button
-                :disabled="sending || !draft.trim()"
-                @click="send"
-                class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-500 disabled:opacity-45 transition-colors flex items-center gap-1.5"
-              >
-                <Send class="w-3.5 h-3.5" />
-                <span>发送</span>
-              </button>
+          <!-- Tab: Knowledge Bases -->
+          <template v-else-if="scopeTab === 'kb'">
+            <label
+              v-for="kb in filteredKbs"
+              :key="kb.id"
+              class="flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <input type="checkbox" :value="kb.id" v-model="scopeSelection.kbIds" class="accent-indigo-600" />
+                <div class="min-w-0">
+                  <div class="font-medium truncate">{{ kb.name }}</div>
+                  <div class="text-[11px] text-slate-400 truncate">{{ kb.desc }}</div>
+                </div>
+              </div>
+              <span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] text-slate-500">{{ kb.type }}</span>
+            </label>
+          </template>
+
+          <!-- Tab: Folders -->
+          <template v-else-if="scopeTab === 'folder'">
+            <label
+              v-for="f in filteredFolders"
+              :key="f.path"
+              class="flex items-center justify-between px-3 py-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <input type="checkbox" :value="f.path" v-model="scopeSelection.folderPaths" class="accent-indigo-600" />
+                <span class="font-mono truncate">{{ f.path }}</span>
+              </div>
+              <span class="text-slate-400">{{ f.count }} 篇</span>
+            </label>
+            <div v-if="!filteredFolders.length" class="py-6 text-center text-slate-400">暂无文件夹分组</div>
+          </template>
+
+          <!-- Tab: Files -->
+          <template v-else>
+            <label
+              v-for="file in filteredFiles"
+              :key="file.id"
+              class="flex items-center justify-between px-3 py-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <input type="checkbox" :value="file.id" v-model="scopeSelection.docIds" class="accent-indigo-600" />
+                <span class="truncate">{{ file.name }}</span>
+              </div>
+              <span class="text-[11px] text-slate-400 font-mono flex-shrink-0">{{ file.folderPath || '/' }}</span>
+            </label>
+            <div v-if="!filteredFiles.length" class="py-6 text-center text-slate-400">暂无匹配文档</div>
+          </template>
+        </div>
+
+        <div class="px-4 py-2.5 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+          <button
+            @click="openPopover = null"
+            class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-500"
+          >
+            完成
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== FLOATING POPOVER: SESSION PINNED FACTS & COMPACT ==================== -->
+    <div
+      v-if="openPopover === 'session' && store.activeSession?.persisted"
+      @click.stop
+      class="fixed inset-0 z-40 flex items-end sm:items-center justify-center p-4 bg-black/20"
+      @mousedown.self="openPopover = null"
+    >
+      <div class="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden text-xs">
+        <div class="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <span class="text-sm font-semibold">会话上下文与固定事实</span>
+          <button @click="openPopover = null" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+        </div>
+        <div class="p-4 space-y-4 max-h-96 overflow-y-auto subtle-scroll">
+          <div class="space-y-2">
+            <div class="font-medium text-slate-700 dark:text-slate-200">固定事实（压缩上下文时永不丢失）</div>
+            <div class="flex gap-1.5">
+              <input
+                v-model="newFactText"
+                placeholder="输入关键约束或结论..."
+                @keydown.enter.prevent="addPinnedFact"
+                class="flex-1 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+              />
+              <button @click="addPinnedFact" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium">添加</button>
             </div>
+            <div class="space-y-1.5">
+              <div
+                v-for="f in store.activeSession.pinnedFacts"
+                :key="f.id"
+                class="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/70 flex items-start justify-between gap-2"
+              >
+                <span class="text-slate-700 dark:text-slate-200 leading-relaxed">{{ f.content }}</span>
+                <button @click="removePinnedFact(f.id)" class="text-slate-400 hover:text-rose-500">×</button>
+              </div>
+              <div v-if="!store.activeSession.pinnedFacts.length" class="text-slate-400">暂无固定事实</div>
+            </div>
+          </div>
+
+          <div class="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+            <span class="text-slate-500">整理过长历史为摘要并归档</span>
+            <button
+              @click="manualCompact"
+              :disabled="compacting"
+              class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-indigo-500 font-medium disabled:opacity-50"
+            >
+              {{ compacting ? '整理中...' : '压缩历史' }}
+            </button>
           </div>
         </div>
       </div>
-    </template>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { ArrowUp, ChevronDown, Paperclip, Pin, Sparkles, Square, Wrench, X } from 'lucide-vue-next'
 import {
-  BookmarkPlus,
-  Brain,
-  ChevronDown,
-  Database,
-  Gauge,
-  Loader2,
-  Minimize2,
-  Send,
-} from 'lucide-vue-next'
-import { waiApi, type ReasoningEffort } from '@/api/wai'
-import { useWaiStore, type ChatMessage, type SettingsTab } from '@/stores/wai'
-import { computeContextBreakdown, formatTokenCount } from '@/utils/contextBudget'
-
-const DEFAULT_SYSTEM_PROMPT =
-  '你是 wAi 企业知识库智能助手。请严格基于授权参考资料作答，在结论后标注 [1]、[2] 来源引用；如资料未涉及请诚实说明。'
+  waiApi,
+  type PendingApproval,
+  type ReasoningEffort,
+  type ToolRiskLevel,
+  type UploadedAttachment,
+} from '@/api/wai'
+import { useWaiStore, type ChatMessage } from '@/stores/wai'
 
 const store = useWaiStore()
-const selectedKbIds = ref<string[]>(store.kbs.map((k) => k.id))
-const includeSharedSpace = ref(true)
-const draft = ref('')
-const sending = ref(false)
-const compacting = ref(false)
-const activeCitation = ref<string | null>(null)
-const showContextPopover = ref(false)
-const showThinkingMenu = ref(false)
-const exactServerTokens = ref<number | null>(null)
-const exactMethod = ref<string>('bpe_calibrated')
 const scrollBox = ref<HTMLElement | null>(null)
+const fileInputRef = ref<HTMLInputElement | null>(null)
 
-const greetingText = computed(() => {
-  const hour = new Date().getHours()
-  const period = hour < 12 ? '上午好' : hour < 18 ? '下午好' : '晚上好'
-  const name = store.effectiveUser?.displayName
-  return name ? `${period}，${name}` : `${period}`
+const inputText = ref('')
+const isStreaming = ref(false)
+const streamingMsgId = ref('')
+const activeRunId = ref('')
+const abortController = ref<AbortController | null>(null)
+const uploadingFile = ref(false)
+const compacting = ref(false)
+const resolvingApprovalId = ref('')
+const expandedCitationKey = ref('')
+const newFactText = ref('')
+
+const openPopover = ref<'agent' | 'scope' | 'session' | null>(null)
+const scopeTab = ref<'shared' | 'kb' | 'folder' | 'file'>('kb')
+const scopeSearch = ref('')
+
+const pendingAttachments = ref<UploadedAttachment[]>([])
+const scopeSelection = reactive({
+  includeSharedSpace: false,
+  kbIds: [] as string[],
+  folderPaths: [] as string[],
+  docIds: [] as string[],
 })
 
-const thinkingOptions: Array<{ value: ReasoningEffort; label: string; desc: string }> = [
-  { value: 'none', label: 'none · 关闭推理', desc: '快速直答，0 思考预留' },
-  { value: 'auto', label: 'auto · 自动', desc: '由模型按问题复杂度自定' },
-  { value: 'minimal', label: 'minimal · 极简', desc: '轻量校验 (~512 tok)' },
-  { value: 'low', label: 'low · 低强度', desc: '简短推理 (~1.5K tok)' },
-  { value: 'medium', label: 'medium · 中等', desc: '平衡速度与深度 (~4K tok)' },
-  { value: 'high', label: 'high · 高强度', desc: '复杂分析推理 (~8K tok)' },
-  { value: 'max', label: 'max · 极深', desc: '最大深度推理 (~16K tok)' },
+const scopeTabs = [
+  { key: 'shared' as const, label: '共享空间' },
+  { key: 'kb' as const, label: '知识库' },
+  { key: 'folder' as const, label: '文件夹' },
+  { key: 'file' as const, label: '文件' },
 ]
 
 const activeMessages = computed(() => store.activeSession?.messages || [])
-const activeMemories = computed(() =>
-  store.longTermMemory.items.filter((m) => m.effectiveStatus === 'active'),
-)
-const activeChatInstance = computed(
-  () => store.runningLlamaChat || store.llamaInstances.find((i) => i.role === 'chat'),
-)
+const enabledAgents = computed(() => store.agents.filter((a) => a.enabled))
+const currentAgent = computed(() => store.activeAgent)
 
-const ctxBudget = computed(() => {
-  const sharedMemoryTexts = store.longTermMemory.enabled
-    ? activeMemories.value.slice(0, store.longTermMemory.maxInjectItems).map((i) => i.content)
-    : []
-  const chatOnlyMessages = activeMessages.value.filter((m) => m.role !== 'compaction')
-
-  return computeContextBreakdown({
-    totalContextWindow: activeChatInstance.value?.ctxSize || 32768,
-    parallelSlots: activeChatInstance.value?.parallelSlots || 4,
-    systemPrompt: DEFAULT_SYSTEM_PROMPT,
-    memoryTexts: sharedMemoryTexts,
-    compactedSummary: store.activeSession?.compactedSummary || '',
-    messages: chatOnlyMessages,
-    draftText: draft.value,
-    outputReserveTokens: store.contextPolicy.outputReserveTokens,
-    reasoningEffort: store.reasoningEffort,
-    autoCompactThreshold: store.contextPolicy.autoCompactThreshold,
-  })
+const greetingText = computed(() => {
+  const hour = new Date().getHours()
+  const name = store.effectiveUser?.displayName || ''
+  if (hour < 12) return `上午好${name ? '，' + name : ''}`
+  if (hour < 18) return `下午好${name ? '，' + name : ''}`
+  return `晚上好${name ? '，' + name : ''}`
 })
 
-const calibratedUsedTokens = computed(() =>
-  Math.ceil(ctxBudget.value.usedInputTokens * (store.systemStatus.tokenScale || 1)),
-)
+interface ScopeChip {
+  key: string
+  kind: 'shared' | 'kb' | 'folder' | 'doc'
+  value: string
+  label: string
+}
 
-async function toggleContextPopover() {
-  showContextPopover.value = !showContextPopover.value
-  if (showContextPopover.value) {
-    try {
-      const msgs = activeMessages.value
-        .filter((m) => m.role !== 'compaction')
-        .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.text }))
-      if (draft.value.trim()) msgs.push({ role: 'user', content: draft.value.trim() })
-      const res = await waiApi.countContextTokens({
-        messages: [{ role: 'system', content: DEFAULT_SYSTEM_PROMPT }, ...msgs],
-      })
-      exactServerTokens.value = res.tokens
-      exactMethod.value = res.method === 'llama_tokenize' ? 'llama /tokenize' : 'BPE cl100k'
-    } catch {
-      exactServerTokens.value = null
+const scopeChips = computed<ScopeChip[]>(() => {
+  const list: ScopeChip[] = []
+  if (scopeSelection.includeSharedSpace) {
+    list.push({ key: 'shared', kind: 'shared', value: 'shared', label: '共享空间' })
+  }
+  for (const id of scopeSelection.kbIds) {
+    const kb = store.kbs.find((k) => k.id === id)
+    list.push({ key: `kb:${id}`, kind: 'kb', value: id, label: kb?.name || id })
+  }
+  for (const path of scopeSelection.folderPaths) {
+    list.push({ key: `folder:${path}`, kind: 'folder', value: path, label: path })
+  }
+  for (const id of scopeSelection.docIds) {
+    const f =
+      store.scopeOptions.files.find((x) => x.id === id) ||
+      store.scopeOptions.sharedDocs.find((x) => x.id === id)
+    list.push({ key: `doc:${id}`, kind: 'doc', value: id, label: f?.name || id })
+  }
+  return list
+})
+
+const filteredSharedDocs = computed(() => {
+  const q = scopeSearch.value.trim().toLowerCase()
+  return store.scopeOptions.sharedDocs.filter((d) => !q || d.name.toLowerCase().includes(q))
+})
+const filteredKbs = computed(() => {
+  const q = scopeSearch.value.trim().toLowerCase()
+  return store.kbs.filter((k) => !q || k.name.toLowerCase().includes(q))
+})
+const filteredFolders = computed(() => {
+  const q = scopeSearch.value.trim().toLowerCase()
+  return store.scopeOptions.folders.filter((f) => !q || f.path.toLowerCase().includes(q))
+})
+const filteredFiles = computed(() => {
+  const q = scopeSearch.value.trim().toLowerCase()
+  return store.scopeOptions.files.filter((f) => !q || f.name.toLowerCase().includes(q))
+})
+
+function togglePopover(kind: 'agent' | 'scope' | 'session') {
+  openPopover.value = openPopover.value === kind ? null : kind
+}
+
+function selectAgent(id: string) {
+  store.activeAgentId = id
+  if (store.activeSession) {
+    store.activeSession.agentId = id
+  }
+  openPopover.value = null
+}
+
+function goManageAgents() {
+  openPopover.value = null
+  store.currentView = 'agents'
+}
+
+function removeScopeChip(chip: ScopeChip) {
+  if (chip.kind === 'shared') scopeSelection.includeSharedSpace = false
+  else if (chip.kind === 'kb') scopeSelection.kbIds = scopeSelection.kbIds.filter((x) => x !== chip.value)
+  else if (chip.kind === 'folder') scopeSelection.folderPaths = scopeSelection.folderPaths.filter((x) => x !== chip.value)
+  else if (chip.kind === 'doc') scopeSelection.docIds = scopeSelection.docIds.filter((x) => x !== chip.value)
+}
+
+function clearScope() {
+  scopeSelection.includeSharedSpace = false
+  scopeSelection.kbIds = []
+  scopeSelection.folderPaths = []
+  scopeSelection.docIds = []
+}
+
+function triggerFilePicker() {
+  fileInputRef.value?.click()
+}
+
+async function onFilesSelected(e: Event) {
+  const input = e.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  if (!files.length) return
+  uploadingFile.value = true
+  try {
+    const sid = store.activeSession?.persisted ? store.activeSession.id : undefined
+    for (const file of files) {
+      const uploaded = await waiApi.uploadAttachment(file, sid)
+      pendingAttachments.value.push(uploaded)
     }
+  } catch (err: any) {
+    store.showToast(err?.message || '附件上传失败')
+  } finally {
+    uploadingFile.value = false
   }
 }
 
-function barPct(tokens: number): string {
-  const pct = (tokens / Math.max(1, ctxBudget.value.totalContextWindow)) * 100
-  return `${Math.min(100, Math.max(0, pct)).toFixed(2)}%`
+function removeAttachment(id: string) {
+  pendingAttachments.value = pendingAttachments.value.filter((a) => a.id !== id)
 }
 
-function effortLabel(effort: ReasoningEffort): string {
-  const map: Record<ReasoningEffort, string> = {
-    none: 'none (关闭)',
-    auto: 'auto',
-    minimal: 'minimal',
-    low: 'low',
-    medium: 'medium',
-    high: 'high',
-    max: 'max',
-  }
-  return map[effort] || 'auto'
+function onEffortChange(e: Event) {
+  store.setReasoningEffort((e.target as HTMLSelectElement).value as ReasoningEffort)
 }
 
-function selectEffort(val: ReasoningEffort) {
-  store.setReasoningEffort(val)
-  showThinkingMenu.value = false
+function toggleCitation(msgId: string, idx: number) {
+  const key = `${msgId}-${idx}`
+  expandedCitationKey.value = expandedCitationKey.value === key ? '' : key
 }
 
-function goSettings(tab: SettingsTab) {
-  store.settingsTab = tab
-  store.currentView = 'settings'
+function riskLabel(r: ToolRiskLevel) {
+  if (r === 'high_risk') return '高风险操作'
+  if (r === 'egress') return '外发操作'
+  if (r === 'write') return '写入操作'
+  return '只读操作'
 }
 
-function toggleKb(id: string) {
-  if (selectedKbIds.value.includes(id)) {
-    selectedKbIds.value = selectedKbIds.value.filter((x) => x !== id)
-  } else {
-    selectedKbIds.value.push(id)
-  }
-}
-
-function toggleCitation(key: string) {
-  activeCitation.value = activeCitation.value === key ? null : key
-}
-
-function saveAnswerToMemory(m: ChatMessage) {
-  const summary = m.text.replace(/\s+/g, ' ').trim().slice(0, 140)
-  const docIds = Array.from(new Set((m.citations || []).map((c) => c.docId).filter(Boolean) as string[]))
-  void store.addMemoryItem({
-    content: summary,
-    category: 'fact',
-    sourceSession: store.activeSession.title,
-    sourceDocIds: docIds,
-    sourceConfidence: docIds.length > 0 ? 'verified' : 'untracked',
-    sensitivity: docIds.length > 0 ? 'normal' : 'sensitive',
+function scrollToBottom() {
+  void nextTick(() => {
+    if (scrollBox.value) {
+      scrollBox.value.scrollTop = scrollBox.value.scrollHeight
+    }
   })
 }
 
-async function scrollToBottom() {
-  await nextTick()
-  if (scrollBox.value) {
-    scrollBox.value.scrollTop = scrollBox.value.scrollHeight
+watch(
+  () => activeMessages.value.length,
+  () => scrollToBottom(),
+)
+
+async function ensurePersistedSession(): Promise<string> {
+  const cur = store.activeSession
+  if (cur?.persisted) return cur.id
+  const created = await waiApi.createSession({
+    agentId: store.activeAgentId,
+    title: inputText.value.trim().slice(0, 28) || '新对话',
+  })
+  if (cur) {
+    cur.id = created.session.id
+    cur.persisted = true
+    cur.title = created.session.title
+    cur.agentId = created.session.agentId
+    store.activeSessionId = cur.id
+  }
+  return created.session.id
+}
+
+async function sendMessage() {
+  const prompt = inputText.value.trim()
+  if ((!prompt && !pendingAttachments.value.length) || isStreaming.value) return
+
+  const session = store.activeSession
+  if (!session) return
+
+  const attachmentsToSend = [...pendingAttachments.value]
+  const scopeToSend = scopeChips.value.length
+    ? {
+        includeSharedSpace: scopeSelection.includeSharedSpace || undefined,
+        kbIds: scopeSelection.kbIds.length ? [...scopeSelection.kbIds] : undefined,
+        folderPaths: scopeSelection.folderPaths.length ? [...scopeSelection.folderPaths] : undefined,
+        docIds: scopeSelection.docIds.length ? [...scopeSelection.docIds] : undefined,
+      }
+    : undefined
+
+  inputText.value = ''
+  pendingAttachments.value = []
+
+  const userMsg: ChatMessage = {
+    id: `u-${Date.now()}`,
+    role: 'user',
+    text: prompt || `请分析附件：${attachmentsToSend.map((a) => a.filename).join('、')}`,
+    attachments: attachmentsToSend,
+  }
+  session.messages.push(userMsg)
+  if (!session.persisted || session.title === '新对话') {
+    session.title = userMsg.text.slice(0, 28)
+  }
+
+  const assistantMsg: ChatMessage = {
+    id: `a-${Date.now() + 1}`,
+    role: 'assistant',
+    text: '',
+    thinking: '',
+    steps: [],
+    citations: [],
+  }
+  session.messages.push(assistantMsg)
+  streamingMsgId.value = assistantMsg.id
+  isStreaming.value = true
+  scrollToBottom()
+
+  try {
+    const sessionId = await ensurePersistedSession()
+    const ctrl = new AbortController()
+    abortController.value = ctrl
+
+    await waiApi.chatStream(
+      {
+        sessionId,
+        agentId: store.activeAgentId,
+        prompt: userMsg.text,
+        reasoningEffort: store.reasoningEffort,
+        attachmentIds: attachmentsToSend.map((a) => a.id),
+        scope: scopeToSend,
+      },
+      {
+        onStep(step) {
+          if (step?.runId) activeRunId.value = step.runId
+          assistantMsg.steps = [...(assistantMsg.steps || []), step]
+          scrollToBottom()
+        },
+        onThinking(delta) {
+          assistantMsg.thinking = (assistantMsg.thinking || '') + delta
+          scrollToBottom()
+        },
+        onToken(delta) {
+          assistantMsg.text += delta
+          scrollToBottom()
+        },
+        onApproval(approval) {
+          assistantMsg.pendingApproval = approval
+          store.pendingApprovals = [
+            approval,
+            ...store.pendingApprovals.filter((a) => a.id !== approval.id),
+          ]
+          scrollToBottom()
+        },
+        onDone(outcome) {
+          if (outcome?.runId) activeRunId.value = outcome.runId
+          if (outcome?.answer && !assistantMsg.text) {
+            assistantMsg.text = outcome.answer
+          }
+          if (outcome?.thinking && !assistantMsg.thinking) {
+            assistantMsg.thinking = outcome.thinking
+          }
+          if (Array.isArray(outcome?.steps) && outcome.steps.length) {
+            assistantMsg.steps = outcome.steps
+          }
+          if (outcome?.degradedReason) {
+            assistantMsg.degradedReason = outcome.degradedReason
+          }
+          if (outcome?.pendingApproval) {
+            assistantMsg.pendingApproval = outcome.pendingApproval
+          }
+          if (Array.isArray(outcome?.citations)) {
+            assistantMsg.citations = outcome.citations.map((c: any, idx: number) => ({
+              idx: idx + 1,
+              docId: c.docId,
+              title: c.docName || c.title,
+              source: c.sourceLabel || c.source || '',
+              page: c.page || '',
+              snippet: c.snippet || '',
+              isCrossDeptShare: c.isCrossDeptShare,
+              dlpNotice: c.dlpNotice,
+            }))
+          }
+          scrollToBottom()
+        },
+        onError(msg) {
+          assistantMsg.text = assistantMsg.text || `执行异常：${msg}`
+        },
+      },
+      ctrl.signal,
+    )
+  } catch (err: any) {
+    if (err?.name !== 'AbortError') {
+      assistantMsg.text = assistantMsg.text || `请求失败：${err?.message || '网络异常'}`
+    }
+  } finally {
+    isStreaming.value = false
+    streamingMsgId.value = ''
+    activeRunId.value = ''
+    abortController.value = null
   }
 }
 
-async function runCompaction(isAuto: boolean) {
-  if (compacting.value) return
-  const session = store.activeSession
-  const realMessages = session.messages.filter((m) => m.role !== 'compaction')
-  if (realMessages.length <= 2) {
-    if (!isAuto) store.showToast('当前历史消息较少，暂无需压缩')
-    return
+async function stopGeneration() {
+  if (activeRunId.value) {
+    void waiApi.cancelRun(activeRunId.value).catch(() => {})
   }
+  abortController.value?.abort()
+  isStreaming.value = false
+}
 
+async function handleApproval(approval: PendingApproval, decision: 'approved' | 'rejected') {
+  resolvingApprovalId.value = approval.id
+  try {
+    const res = await waiApi.resolveApproval(approval.id, decision)
+    approval.status = decision
+    store.pendingApprovals = store.pendingApprovals.filter((a) => a.id !== approval.id)
+    const session = store.activeSession
+    if (session && res?.answer) {
+      session.messages.push({
+        id: `a-resume-${Date.now()}`,
+        role: 'assistant',
+        text: res.answer,
+        thinking: res.thinking,
+        steps: res.steps,
+        degradedReason: res.degradedReason,
+        pendingApproval: res.pendingApproval,
+        citations: (res.citations || []).map((c: any, idx: number) => ({
+          idx: idx + 1,
+          docId: c.docId,
+          title: c.docName || c.title,
+          source: c.sourceLabel || c.source || '',
+          page: c.page || '',
+          snippet: c.snippet || '',
+          isCrossDeptShare: c.isCrossDeptShare,
+          dlpNotice: c.dlpNotice,
+        })),
+      })
+      scrollToBottom()
+    }
+  } catch (err: any) {
+    store.showToast(err?.message || '处理审批失败')
+  } finally {
+    resolvingApprovalId.value = ''
+  }
+}
+
+async function addPinnedFact() {
+  const content = newFactText.value.trim()
+  if (!content || !store.activeSession?.persisted) return
+  try {
+    const res = await waiApi.addPinnedFact(store.activeSession.id, content)
+    store.activeSession.pinnedFacts.unshift(res.fact)
+    newFactText.value = ''
+    store.showToast('已添加固定事实')
+  } catch (err: any) {
+    store.showToast(err?.message || '添加失败')
+  }
+}
+
+async function pinMessageFact(text: string) {
+  if (!store.activeSession?.persisted) return
+  const snippet = text.replace(/\s+/g, ' ').slice(0, 160)
+  const res = await waiApi.addPinnedFact(store.activeSession.id, snippet)
+  store.activeSession.pinnedFacts.unshift(res.fact)
+  store.showToast('已固定至本会话事实')
+}
+
+async function removePinnedFact(factId: string) {
+  if (!store.activeSession?.persisted) return
+  await waiApi.deletePinnedFact(store.activeSession.id, factId)
+  store.activeSession.pinnedFacts = store.activeSession.pinnedFacts.filter((f) => f.id !== factId)
+}
+
+async function manualCompact() {
+  const session = store.activeSession
+  if (!session?.persisted) return
   compacting.value = true
   try {
-    const data = await waiApi.compactContext({
-      messages: realMessages.map((m) => ({
-        role: m.role === 'assistant' ? 'assistant' : 'user',
-        content: m.text,
-        thinking: m.thinking,
-      })),
+    const payloadMessages = session.messages
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.text }))
+    const res = await waiApi.compactContext({
+      sessionId: session.id,
+      messages: payloadMessages,
       previousSummary: session.compactedSummary,
-      keepRecent: store.contextPolicy.keepRecentMessages,
     })
-
-    session.compactedSummary = data.summary
-    const keptRecentOriginal = realMessages.slice(-Math.max(2, data.keptMessages.length))
-
-    session.messages = [
-      {
-        id: `compact-${Date.now()}`,
-        role: 'compaction',
-        text: data.summary,
-        compactionMeta: {
-          compactedCount: data.compactedCount,
-          tokensBefore: data.tokensBefore,
-          tokensAfter: data.tokensAfter,
-          savedTokens: data.savedTokens,
-          method: data.method,
-          summary: data.summary,
-        },
+    session.compactedSummary = res.summary
+    session.messages.push({
+      id: `cmp-${Date.now()}`,
+      role: 'compaction',
+      text: res.summary,
+      compactionMeta: {
+        compactedCount: res.compactedCount,
+        tokensBefore: res.tokensBefore,
+        tokensAfter: res.tokensAfter,
+        savedTokens: res.savedTokens,
+        method: res.method,
+        summary: res.summary,
       },
-      ...keptRecentOriginal,
-    ]
-    showContextPopover.value = false
-    store.showToast(
-      isAuto
-        ? `上下文超限，已自动压缩节省 ${data.savedTokens} tokens`
-        : `上下文压缩完成，节省 ${data.savedTokens} tokens`,
-    )
+    })
+    openPopover.value = null
+    store.showToast(`已归档 ${res.compactedCount} 条历史消息`)
   } catch (err: any) {
-    store.showToast(`上下文压缩失败：${err?.message || err}`)
+    store.showToast(err?.message || '压缩失败')
   } finally {
     compacting.value = false
   }
 }
 
-async function send() {
-  const text = draft.value.trim()
-  if (!text || sending.value) return
-  showThinkingMenu.value = false
+async function saveToMemory(msg: ChatMessage) {
+  const sourceDocIds = (msg.citations || []).map((c) => c.docId).filter(Boolean) as string[]
+  await store.addMemoryItem({
+    content: msg.text.replace(/\s+/g, ' ').slice(0, 220),
+    category: 'fact',
+    sourceSession: store.activeSession?.title,
+    sourceDocIds,
+    sourceConfidence: sourceDocIds.length ? 'verified' : 'untracked',
+  })
+}
 
-  if (
-    activeMessages.value.length > 0 &&
-    store.contextPolicy.autoCompactEnabled &&
-    ctxBudget.value.usageRatio >= store.contextPolicy.autoCompactThreshold
-  ) {
-    await runCompaction(true)
-  }
-
-  draft.value = ''
-  const session = store.activeSession
-  if (session.messages.length === 0) {
-    session.title = text.slice(0, 22) + (text.length > 22 ? '…' : '')
-  }
-
-  session.messages.push({ id: `u-${Date.now()}`, role: 'user', text })
-  await scrollToBottom()
-  sending.value = true
-
-  const userDept = store.deptName(store.effectiveUser?.primaryDeptId || '')
-  const userLevel = `L${store.effectiveUser?.clearanceLevel || 1}`
-
+async function copyText(text: string) {
   try {
-    const payloadMessages = session.messages
-      .filter((m) => m.role !== 'compaction')
-      .slice(-12)
-      .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.text }))
-
-    const res = await waiApi.chat({
-      instanceId: store.runningLlamaChat?.id,
-      systemPrompt: DEFAULT_SYSTEM_PROMPT,
-      reasoningEffort: store.reasoningEffort,
-      contextSummary: session.compactedSummary,
-      kbIds: selectedKbIds.value,
-      includeSharedSpace: includeSharedSpace.value,
-      useRag: true,
-      useMemory: store.longTermMemory.enabled,
-      messages: payloadMessages,
-    })
-
-    session.lastPrefixFingerprint = res.promptPrefixFingerprint || ''
-    store.systemStatus.tokenScale = res.tokenScale || store.systemStatus.tokenScale
-
-    const hits = res.citations || []
-    session.messages.push({
-      id: `a-${Date.now()}`,
-      role: 'assistant',
-      thinking: res.thinking || undefined,
-      meta: {
-        model: res.model,
-        retrievalEngine: res.retrievalEngine,
-        rerankEngine: res.rerankEngine,
-        promptPrefixFingerprint: res.promptPrefixFingerprint,
-        tokenScale: res.tokenScale,
-      },
-      steps: [
-        {
-          label: 'ACL 混合检索',
-          detail: `[${userDept} · ${userLevel}] ${res.retrievalEngine}${res.rerankEngine ? ` → Rerank(${res.rerankEngine})` : ''}，命中 ${hits.length} 条授权切片`,
-        },
-        ...(res.dlpTriggeredCount
-          ? [{ label: 'DLP 内容保护', detail: `已对 ${res.dlpTriggeredCount} 处跨部门受限引用执行脱敏/披露上限保护` }]
-          : []),
-        {
-          label: '长期记忆校验',
-          detail: store.longTermMemory.enabled
-            ? `已实时校验来源权限并注入 ${res.injectedMemoryCount} 条有效记忆`
-            : '长期记忆已关闭（会话严格隔离）',
-        },
-      ],
-      text: res.reply || '(返回为空)',
-      citations: hits.map((h, i) => ({
-        idx: i + 1,
-        docId: h.docId,
-        title: h.docName,
-        source: h.sourceLabel,
-        page: h.page,
-        snippet: h.snippet,
-        vectorScore: h.vectorScore,
-        bm25Score: h.bm25Score,
-        rerankScore: h.rerankScore,
-        isCrossDeptShare: h.isCrossDeptShare,
-        dlpNotice: h.dlpNotice,
-      })),
-    })
-
-    if (
-      store.contextPolicy.autoCompactEnabled &&
-      ctxBudget.value.usageRatio >= store.contextPolicy.autoCompactThreshold
-    ) {
-      await runCompaction(true)
-    }
-  } catch (err: any) {
-    session.messages.push({
-      id: `err-${Date.now()}`,
-      role: 'assistant',
-      text: `检索或推理失败：${err?.message || err}`,
-    })
-  } finally {
-    sending.value = false
-    await scrollToBottom()
-  }
+    await navigator.clipboard.writeText(text)
+    store.showToast('已复制到剪贴板')
+  } catch {}
 }
 </script>

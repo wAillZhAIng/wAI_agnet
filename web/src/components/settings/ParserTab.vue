@@ -226,13 +226,11 @@ async function syncNow(id: string) {
   try {
     const res = await waiApi.syncCloudConnector(id)
     store.showToast(res.message)
-    await store.refreshJobsAndHealth()
     // Poll once shortly after to update connector status & documents
     window.setTimeout(async () => {
       const cc = await waiApi.listCloudConnectors()
       store.cloudConnectors = cc.connectors
       await store.refreshAuthorizedData()
-      await store.refreshJobsAndHealth()
     }, 2200)
   } catch (err: any) {
     store.showToast(err?.message || '触发同步失败')

@@ -1,12 +1,15 @@
+import { db } from './db.js'
 import { llamaManager } from './llamaManager.js'
 import { circuitBreakers, concurrencyGovernor, withRetry } from './resilience.js'
 import { repo } from './store.js'
 import type {
+  ClearanceLevel,
   DlpPolicy,
   DocumentAcl,
   KnowledgeChunkRecord,
   KnowledgeDocRecord,
   MemoryItem,
+  QueryScopeSelection,
   SharedPermissionLevel,
   WaiUserRecord,
 } from './types.js'
@@ -36,7 +39,12 @@ export function evaluateAclAccess(
   ownerId: string,
   ownerDeptId: string,
   chunkMode: 'standard' | 'acl' = 'acl',
+  maxAllowedSecurityLevel: ClearanceLevel = 4,
 ): UserAccessEvaluation {
+  // Hard Egress Security Cap (e.g., External Cloud Models block L3/L4 regardless of user clearance!)
+  if (acl.securityLevel > maxAllowedSecurityLevel) {
+    return { allowed: false, accessSource: 'denied', effectivePermission: 'ai_cite_only', isCrossDeptShare: false }
+  }
   if (acl.denyUsers?.includes(user.id)) {
     return { allowed: false, accessSource: 'denied', effectivePermission: 'ai_cite_only', isCrossDeptShare: false }
   }
@@ -104,15 +112,13 @@ export function canManageDocAcl(user: WaiUserRecord, doc: KnowledgeDocRecord): b
   return false
 }
 
-// ==================== Bilingual Tokenization, BM25 & Embeddings ====================
+// ==================== Bilingual Tokenization, BM25, FTS5 & pgvector Embeddings ====================
 
 export function tokenizeForBm25(text: string): string[] {
   const lower = text.toLowerCase()
   const tokens: string[] = []
-  // Latin / numeric words
   const words = lower.match(/[a-z0-9_.-]{2,}/g) || []
   for (const w of words) tokens.push(w)
-  // CJK unigrams + bigrams for strong Chinese recall
   const cjkRuns = lower.match(/[\u4e00-\u9fff]+/g) || []
   for (const run of cjkRuns) {
     if (run.length === 1) {
@@ -126,7 +132,6 @@ export function tokenizeForBm25(text: string): string[] {
   return tokens
 }
 
-/** Deterministic local 256-dim L2-normalized feature-hashing vector fallback when no live embedding server is running */
 function localFeatureHashEmbedding(text: string, dims = 256): number[] {
   const vec = new Float64Array(dims)
   const toks = tokenizeForBm25(text)
@@ -160,48 +165,47 @@ export function cosineSimilarity(a?: number[], b?: number[]): number {
   return denom > 0 ? dot / denom : 0
 }
 
-/**
- * Generates real dense embeddings via running llama.cpp Embedding server or configured Embedding API,
- * protected by Circuit Breaker + Retry + Concurrency Governor; gracefully degrades to local 256-d vector if offline.
- */
 export async function embedTexts(texts: string[]): Promise<{ vectors: number[][]; modelLabel: string }> {
   if (!texts.length) return { vectors: [], modelLabel: 'none' }
 
   const runningEmbed = await llamaManager.findRunningByRole('embedding')
-  const models = await repo.getModels()
-  const externalEmbed = models.find((m) => m.type === 'Embedding' && m.source === 'OpenAI 兼容' && m.endpoint)
+  const models = await repo.listModels(true)
+  const configuredEmbed = models.find((m) => m.type === 'Embedding' && m.endpoint && m.source !== 'llama.cpp')
 
   const targetEndpoint = runningEmbed
     ? `${llamaManager.getBaseUrl(runningEmbed)}/v1/embeddings`
-    : externalEmbed
-      ? `${externalEmbed.endpoint.replace(/\/+$/, '')}/embeddings`
+    : configuredEmbed
+      ? `${configuredEmbed.endpoint.replace(/\/+$/, '')}/embeddings`
       : ''
-  const targetModel = runningEmbed?.name || externalEmbed?.name || 'local-embed'
-  const apiKey = runningEmbed?.apiKey || externalEmbed?.apiKey || ''
+  const targetModel = runningEmbed?.name || configuredEmbed?.modelId || configuredEmbed?.name || 'local-embed'
+  const apiKey = runningEmbed?.apiKey || configuredEmbed?.apiKey || ''
 
   if (targetEndpoint) {
     const release = await concurrencyGovernor.acquire('embedding', 4)
     try {
       const vectors = await circuitBreakers.execute('embedding', () =>
-        withRetry(async () => {
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-          if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`
-          const res = await fetch(targetEndpoint, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ model: targetModel, input: texts }),
-            signal: AbortSignal.timeout(15000),
-          })
-          if (!res.ok) throw new Error(`Embedding HTTP ${res.status}`)
-          const json: any = await res.json()
-          const arr: number[][] = (json?.data || []).map((d: any) => d.embedding)
-          if (arr.length !== texts.length) throw new Error('Embedding 维度数量不匹配')
-          return arr
-        }, { maxAttempts: 2 }),
+        withRetry(
+          async () => {
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+            if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`
+            const res = await fetch(targetEndpoint, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ model: targetModel, input: texts }),
+              signal: AbortSignal.timeout(15000),
+            })
+            if (!res.ok) throw new Error(`Embedding HTTP ${res.status}`)
+            const json: any = await res.json()
+            const arr: number[][] = (json?.data || []).map((d: any) => d.embedding)
+            if (arr.length !== texts.length) throw new Error('Embedding 维度数量不匹配')
+            return arr
+          },
+          { maxAttempts: 2 },
+        ),
       )
       return { vectors, modelLabel: targetModel }
     } catch {
-      // fall back to local hash vector so ingestion/search never blocks
+      // fall back to deterministic local hash vector when offline
     } finally {
       release()
     }
@@ -224,35 +228,83 @@ async function rerankCandidates(
   const endpoint = `${llamaManager.getBaseUrl(runningRerank)}/v1/reranking`
   try {
     const scores = await circuitBreakers.execute('rerank', () =>
-      withRetry(async () => {
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-        if (runningRerank.apiKey) headers['Authorization'] = `Bearer ${runningRerank.apiKey}`
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            model: runningRerank.name,
-            query,
-            documents: candidates.map((c) => c.text),
-            top_n: candidates.length,
-          }),
-          signal: AbortSignal.timeout(10000),
-        })
-        if (!res.ok) throw new Error(`Rerank HTTP ${res.status}`)
-        const json: any = await res.json()
-        const out = new Map<number, number>()
-        for (const row of json?.results || []) {
-          if (typeof row.index === 'number' && typeof row.relevance_score === 'number') {
-            out.set(candidates[row.index].idx, row.relevance_score)
+      withRetry(
+        async () => {
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+          if (runningRerank.apiKey) headers['Authorization'] = `Bearer ${runningRerank.apiKey}`
+          const res = await fetch(endpoint, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: runningRerank.name,
+              query,
+              documents: candidates.map((c) => c.text),
+              top_n: candidates.length,
+            }),
+            signal: AbortSignal.timeout(10000),
+          })
+          if (!res.ok) throw new Error(`Rerank HTTP ${res.status}`)
+          const json: any = await res.json()
+          const out = new Map<number, number>()
+          for (const row of json?.results || []) {
+            if (typeof row.index === 'number' && typeof row.relevance_score === 'number') {
+              out.set(candidates[row.index].idx, row.relevance_score)
+            }
           }
-        }
-        return out
-      }, { maxAttempts: 2 }),
+          return out
+        },
+        { maxAttempts: 2 },
+      ),
     )
     return { scores, usedModel: runningRerank.name }
   } catch {
     return null
   }
+}
+
+/** Indexed FTS5 / PostgreSQL GIN lexical recall boost */
+async function queryFullTextIndex(query: string, limit = 60): Promise<Map<string, number>> {
+  const out = new Map<string, number>()
+  const cleanTokens = tokenizeForBm25(query).slice(0, 12)
+  if (!cleanTokens.length) return out
+
+  try {
+    if (db.hasSqliteFts5) {
+      const ftsExpr = cleanTokens.map((t) => `"${t.replace(/"/g, '')}"`).join(' OR ')
+      const rows = await db.query<{ chunk_id: string; rank: number }>(
+        `SELECT chunk_id, bm25(wai_chunks_fts) as rank FROM wai_chunks_fts WHERE wai_chunks_fts MATCH ? ORDER BY rank ASC LIMIT ?`,
+        [ftsExpr, limit],
+      )
+      rows.forEach((r, idx) => out.set(r.chunk_id, 1 / (1 + idx)))
+    } else if (db.dialect === 'postgres') {
+      const rows = await db.query<{ id: string; rank: number }>(
+        `SELECT id, ts_rank_cd(tsv, plainto_tsquery('simple', ?)) as rank FROM wai_chunks WHERE tsv @@ plainto_tsquery('simple', ?) ORDER BY rank DESC LIMIT ?`,
+        [query, query, limit],
+      )
+      rows.forEach((r) => out.set(r.id, Number(r.rank || 0)))
+    }
+  } catch {
+    // Graceful fallback to in-pool BM25 if FTS syntax cannot parse exotic query chars
+  }
+  return out
+}
+
+/** Optional PostgreSQL pgvector HNSW fast ANN lookup when pgvector is active */
+async function queryPgVectorHnsw(qVec: number[], limit = 60): Promise<Map<string, number>> {
+  const out = new Map<string, number>()
+  const pgVecDim = Math.max(64, Number(process.env.WAI_VECTOR_DIM) || 1024)
+  if (!db.hasPgVector || qVec.length !== pgVecDim) return out
+  try {
+    const vecLiteral = `[${qVec.join(',')}]`
+    const rows = await db.query<{ id: string; sim: number }>(
+      `SELECT id, 1 - (embedding_vec <=> ?::vector) as sim FROM wai_chunks WHERE embedding_vec IS NOT NULL ORDER BY embedding_vec <=> ?::vector ASC LIMIT ?`,
+      [vecLiteral, vecLiteral, limit],
+    )
+    for (const r of rows) out.set(r.id, Math.max(0, Number(r.sim || 0)))
+  } catch {
+    // fall back to exact cosine in authorized pool
+  }
+  return out
 }
 
 // ==================== Chunk Splitting ====================
@@ -287,7 +339,7 @@ export function splitTextIntoChunks(raw: string, maxChars = 600, overlap = 80): 
   return chunks
 }
 
-// ==================== DLP Content Protection (Persistent SQL Ledger) ====================
+// ==================== DLP Content Protection (Atomic SQL Transaction) ====================
 
 const SENSITIVE_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
   { pattern: /\b1[3-9]\d{9}\b/g, label: '[手机号已脱敏]' },
@@ -313,6 +365,7 @@ export interface SafeRetrievedChunk {
   chunkId: string
   docId: string
   docName: string
+  folderPath: string
   page: string
   sourceLabel: string
   snippet: string
@@ -325,29 +378,55 @@ export interface SafeRetrievedChunk {
 }
 
 /**
- * Full Hybrid RAG Retrieval Pipeline:
- * 1. Hard ACL Pre-Filter BEFORE any scoring (zero existence disclosure)
- * 2. Real BM25 + Cosine Vector Similarity + RRF Fusion
- * 3. Real Rerank stage (when llama.cpp Rerank engine is online)
- * 4. Persistent SQL-backed DLP guards (quote cap, cumulative disclosure circuit-breaker, redaction, summary-only)
+ * Full Hybrid RAG Pipeline:
+ * 1. Hard ACL Pre-Filter + External-Model L3/L4 Egress Guard + @ Scope Filter (Zero Existence Disclosure)
+ * 2. Indexed FTS5 / PG GIN + BM25 + pgvector HNSW / Cosine Vector Similarity + RRF Fusion
+ * 3. Live Rerank stage (llama.cpp /v1/reranking)
+ * 4. Atomic Transactional SQL DLP Guard (concurrency-safe!)
  */
 export async function hybridSearchAuthorized(params: {
   user: WaiUserRecord
   query: string
   kbIds?: string[]
   includeSharedSpace?: boolean
+  scope?: QueryScopeSelection
+  maxAllowedSecurityLevel?: ClearanceLevel
   topK?: number
+  skipDlpWrite?: boolean
 }): Promise<{
   hits: SafeRetrievedChunk[]
   retrievalEngine: string
   rerankEngine?: string
   dlpTriggeredCount: number
+  latencyMs: number
 }> {
-  const { user, query, kbIds, includeSharedSpace = true, topK = 5 } = params
-  const [docs, allChunks] = await Promise.all([repo.listDocuments(), repo.listAllChunks()])
+  const startedAt = Date.now()
+  const {
+    user,
+    query,
+    kbIds,
+    includeSharedSpace = true,
+    scope,
+    maxAllowedSecurityLevel = 4,
+    topK = 5,
+    skipDlpWrite = false,
+  } = params
+
+  const effectiveKbIds = scope?.kbIds?.length ? scope.kbIds : kbIds
+  const effectiveFolders = scope?.folderPaths?.filter(Boolean) || []
+  const effectiveDocIds = scope?.docIds?.filter(Boolean) || []
+  const effectiveIncludeShared = scope?.includeSharedSpace !== undefined ? scope.includeSharedSpace : includeSharedSpace
+  const hasExplicitScope =
+    Boolean(effectiveKbIds?.length) || effectiveFolders.length > 0 || effectiveDocIds.length > 0
+
+  const [docs, allChunks, ftsBoostMap] = await Promise.all([
+    repo.listDocuments(),
+    repo.listAllChunks(),
+    queryFullTextIndex(query, 80),
+  ])
   const docMap = new Map(docs.map((d) => [d.id, d]))
 
-  // Step 1: Hard ACL Pre-Filter BEFORE vector / BM25 scoring
+  // Step 1: Hard ACL Pre-Filter + External-Model L3/L4 Egress Cap + @ Scope Filter
   const pool: Array<{
     chunk: KnowledgeChunkRecord
     doc: KnowledgeDocRecord
@@ -358,11 +437,25 @@ export async function hybridSearchAuthorized(params: {
   for (const chunk of allChunks) {
     const doc = docMap.get(chunk.docId)
     if (!doc || doc.status !== 'ready') continue
-    const evalRes = evaluateAclAccess(user, chunk.acl, doc.ownerId, doc.ownerDeptId, chunk.chunkMode)
+    const evalRes = evaluateAclAccess(
+      user,
+      chunk.acl,
+      doc.ownerId,
+      doc.ownerDeptId,
+      chunk.chunkMode,
+      maxAllowedSecurityLevel,
+    )
     if (!evalRes.allowed) continue // Silent drop — zero existence disclosure
 
-    const inSelectedKb = !kbIds?.length || kbIds.includes(chunk.kbId)
-    if (!inSelectedKb && !(includeSharedSpace && evalRes.isCrossDeptShare)) continue
+    if (hasExplicitScope) {
+      const matchDoc = effectiveDocIds.includes(doc.id)
+      const matchFolder = effectiveFolders.some((fp) => doc.folderPath === fp || doc.folderPath.startsWith(`${fp}/`))
+      const matchKb = Boolean(effectiveKbIds?.includes(chunk.kbId))
+      const matchShared = effectiveIncludeShared && evalRes.isCrossDeptShare
+      if (!matchDoc && !matchFolder && !matchKb && !matchShared) continue
+    } else if (!effectiveIncludeShared && evalRes.isCrossDeptShare) {
+      continue
+    }
 
     pool.push({
       chunk,
@@ -373,10 +466,15 @@ export async function hybridSearchAuthorized(params: {
   }
 
   if (pool.length === 0) {
-    return { hits: [], retrievalEngine: 'Hybrid(Vector+BM25+RRF)', dlpTriggeredCount: 0 }
+    return {
+      hits: [],
+      retrievalEngine: db.hasPgVector ? 'Hybrid(pgvector-HNSW+GIN+RRF)' : 'Hybrid(Vector+FTS5/BM25+RRF)',
+      dlpTriggeredCount: 0,
+      latencyMs: Date.now() - startedAt,
+    }
   }
 
-  // Step 2A: Real BM25 scoring across authorized pool
+  // Step 2A: Real BM25 + Indexed FTS boost
   const qTokens = tokenizeForBm25(query)
   const N = pool.length
   const avgDl = pool.reduce((acc, p) => acc + p.tokens.length, 0) / Math.max(1, N)
@@ -402,13 +500,17 @@ export async function hybridSearchAuthorized(params: {
       const idf = Math.log(1 + (N - n + 0.5) / (n + 0.5))
       score += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (dl / avgDl))))
     }
-    return score
+    const ftsBonus = ftsBoostMap.get(p.chunk.id) || 0
+    return score + ftsBonus * 0.5
   })
 
-  // Step 2B: Real Dense Vector Cosine Similarity
+  // Step 2B: Dense Vector Similarity (pgvector HNSW fast path on PG, exact cosine fallback)
   const { vectors: qVecs, modelLabel: embedLabel } = await embedTexts([query])
   const qVec = qVecs[0]
+  const hnswScores = await queryPgVectorHnsw(qVec, Math.max(40, topK * 6))
   const vecScores = pool.map((p) => {
+    const hnsw = hnswScores.get(p.chunk.id)
+    if (typeof hnsw === 'number') return hnsw
     const cVec =
       p.chunk.embedding && p.chunk.embedding.length === qVec.length
         ? p.chunk.embedding
@@ -438,7 +540,7 @@ export async function hybridSearchAuthorized(params: {
     .sort((a, b) => b.rrfScore - a.rrfScore)
     .slice(0, Math.max(topK * 2, 10))
 
-  // Step 3: Optional live Rerank stage via llama.cpp Rerank node
+  // Step 3: Live Rerank stage
   let rerankEngine: string | undefined
   const reranked = await rerankCandidates(
     query,
@@ -458,7 +560,7 @@ export async function hybridSearchAuthorized(params: {
 
   const topHits = ranked.slice(0, topK)
 
-  // Step 4: Persistent SQL-backed DLP guards for cross-department restricted shares
+  // Step 4: ATOMIC Transactional SQL DLP Guards
   let dlpTriggeredCount = 0
   const hits: SafeRetrievedChunk[] = []
 
@@ -492,17 +594,22 @@ export async function hybridSearchAuthorized(params: {
           dlpTriggeredCount++
         }
 
-        // Persistent SQL atomic check & record (survives restarts, concurrency-safe!)
-        const alreadyDisclosed = await repo.getDlpDisclosedChars(user.id, doc.id)
-        const maxCum = Math.max(120, dlp.maxCumulativeRevealChars || 600)
-        if (alreadyDisclosed >= maxCum) {
-          snippet =
-            dlp.shareableSummary?.trim() ||
-            `【DLP 累计披露保护触发】您今日对该跨部门受限文档的累计引用已达上限（${maxCum} 字），已自动切换为受控摘要模式。`
-          dlpNotice = '触发累计披露上限保护'
-          dlpTriggeredCount++
-        } else {
-          await repo.recordDlpDisclosure(user.id, doc.id, chunk.id, snippet.length)
+        if (!skipDlpWrite) {
+          const maxCum = Math.max(120, dlp.maxCumulativeRevealChars || 600)
+          const atomic = await repo.checkAndRecordDlpAtomic({
+            userId: user.id,
+            docId: doc.id,
+            chunkId: chunk.id,
+            candidateChars: snippet.length,
+            maxCumulativeChars: maxCum,
+          })
+          if (!atomic.allowed) {
+            snippet =
+              dlp.shareableSummary?.trim() ||
+              `【DLP 累计披露保护触发】您今日对该跨部门受限文档的累计引用已达上限（${maxCum} 字），已自动切换为受控摘要模式。`
+            dlpNotice = '触发累计披露上限保护'
+            dlpTriggeredCount++
+          }
         }
       }
     }
@@ -511,6 +618,7 @@ export async function hybridSearchAuthorized(params: {
       chunkId: chunk.id,
       docId: doc.id,
       docName: doc.name,
+      folderPath: doc.folderPath || '',
       page: chunk.page,
       sourceLabel: evalRes.isCrossDeptShare ? `跨部门共享 · ${doc.platform}` : `${doc.platform} · ${doc.parser}`,
       snippet,
@@ -523,11 +631,13 @@ export async function hybridSearchAuthorized(params: {
     })
   }
 
+  const indexTag = db.hasPgVector ? 'pgvector-HNSW' : db.hasSqliteFts5 ? 'FTS5+Vector' : 'Vector+BM25'
   return {
     hits,
-    retrievalEngine: `Hybrid(Vector:${embedLabel} + BM25 + RRF)`,
+    retrievalEngine: `Hybrid(${indexTag}:${embedLabel}+RRF)`,
     rerankEngine,
     dlpTriggeredCount,
+    latencyMs: Date.now() - startedAt,
   }
 }
 
@@ -538,7 +648,10 @@ export interface EvaluatedMemoryItem extends MemoryItem {
   statusReason: string
 }
 
-export async function evaluateUserMemories(user: WaiUserRecord): Promise<{
+export async function evaluateUserMemories(
+  user: WaiUserRecord,
+  maxAllowedSecurityLevel: ClearanceLevel = 4,
+): Promise<{
   allOwned: EvaluatedMemoryItem[]
   injectable: EvaluatedMemoryItem[]
 }> {
@@ -575,9 +688,19 @@ export async function evaluateUserMemories(user: WaiUserRecord): Promise<{
           revokedReason = '来源文档已删除，关联记忆自动撤权失效'
           break
         }
-        const access = evaluateAclAccess(user, doc.acl, doc.ownerId, doc.ownerDeptId, doc.chunkMode)
+        const access = evaluateAclAccess(
+          user,
+          doc.acl,
+          doc.ownerId,
+          doc.ownerDeptId,
+          doc.chunkMode,
+          maxAllowedSecurityLevel,
+        )
         if (!access.allowed) {
-          revokedReason = '您已失去来源文档的访问权限，关联记忆已自动停止注入'
+          revokedReason =
+            doc.acl.securityLevel > maxAllowedSecurityLevel
+              ? '当前外部云模型禁止访问 L3/L4 机密来源派生记忆'
+              : '您已失去来源文档的访问权限，关联记忆已自动停止注入'
           break
         }
       }

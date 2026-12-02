@@ -28,9 +28,11 @@ import {
   hybridSearchAuthorized,
   splitTextIntoChunks,
 } from './ragEngine.js'
-import { circuitBreakers, withRetry } from './resilience.js'
+import { circuitBreakers } from './resilience.js'
+import { registerAgentRoutes } from './routes/agentRoutes.js'
+import { createRateLimiter, IS_USING_DEFAULT_SECRET } from './security/crypto.js'
 import { repo } from './store.js'
-import { getThinkingBudgetTokens, tokenManager } from './tokenizer.js'
+import { tokenManager } from './tokenizer.js'
 import type {
   ClearanceLevel,
   CloudConnectorConfig,
@@ -38,8 +40,6 @@ import type {
   KnowledgeChunkRecord,
   KnowledgeDocRecord,
   LlamaInstanceConfig,
-  ModelConfigRecord,
-  ReasoningEffort,
   StorageBackendRecord,
   UserRoleCode,
   WaiUserRecord,
@@ -53,21 +53,24 @@ const HOST = process.env.WAI_HOST || '0.0.0.0'
 app.use(cors())
 app.use(express.json({ limit: '12mb' }))
 
-/** Wraps async Express 4 handlers so rejected promises always reach the error middleware */
 const asyncHandler =
   (fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>) =>
   (req: Request, res: Response, next: NextFunction) => {
     Promise.resolve(fn(req, res, next)).catch(next)
   }
 
+const authRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 30,
+  message: '登录或注册请求过于频繁，请稍后再试',
+})
+
 // ==================== Global Default-Deny Auth Gate ====================
-// Every /api/* route requires a valid Bearer token unless explicitly allowlisted in auth.ts
 app.use(globalAuthGate)
 
-// ==================== Helper: Mask Connector Secrets ====================
 function sanitizeConnector(c: CloudConnectorConfig): CloudConnectorConfig {
   const masked = c.token ? `••••${c.token.slice(-4)}` : c.tokenMasked || ''
-  return { ...c, token: undefined, tokenMasked: masked }
+  return { ...c, token: undefined, tokenEnc: undefined, tokenMasked: masked }
 }
 
 function getLanIps(): string[] {
@@ -81,11 +84,12 @@ function getLanIps(): string[] {
   return ips
 }
 
-// ==================== Register Persistent Async Job Workers ====================
+// ==================== Register Persistent Leased Async Job Workers ====================
 jobQueue.register('doc.ingest', async (job, reportProgress) => {
   const payload = job.payload as {
     docId: string
     kbId: string
+    folderPath?: string
     name: string
     origin: 'local' | 'cloud'
     platform: string
@@ -123,6 +127,7 @@ jobQueue.register('doc.ingest', async (job, reportProgress) => {
     const doc: KnowledgeDocRecord = {
       id: payload.docId,
       kbId: payload.kbId,
+      folderPath: payload.folderPath || '',
       name: payload.name,
       origin: payload.origin,
       platform: payload.platform,
@@ -138,7 +143,7 @@ jobQueue.register('doc.ingest', async (job, reportProgress) => {
     }
 
     await repo.upsertDocument(doc)
-    await repo.replaceDocumentChunks(payload.docId, chunks)
+    await repo.replaceDocumentChunks(payload.docId, doc.name, chunks)
     await repo.addAudit(
       payload.ownerId,
       payload.ownerName,
@@ -169,7 +174,14 @@ jobQueue.register('cloud.sync', async (job, reportProgress) => {
 // ==================== Public Health & Auth Endpoints ====================
 
 app.get('/health', (_req, res) => {
-  res.json({ ok: true, service: 'wAi', db: db.label, time: new Date().toISOString() })
+  res.json({
+    ok: true,
+    service: 'wAi',
+    db: db.label,
+    hasPgVector: db.hasPgVector,
+    hasSqliteFts5: db.hasSqliteFts5,
+    time: new Date().toISOString(),
+  })
 })
 
 app.get(
@@ -219,6 +231,7 @@ app.get(
 
 app.post(
   '/api/wai/auth/login',
+  authRateLimiter,
   asyncHandler(async (req, res) => {
     const { username, password } = req.body || {}
     if (!username || !password) {
@@ -256,6 +269,7 @@ app.post(
 
 app.post(
   '/api/wai/auth/register',
+  authRateLimiter,
   asyncHandler(async (req, res) => {
     const { username, password, displayName, primaryDeptId, inviteCode } = req.body || {}
     const cleanUser = String(username || '').trim()
@@ -263,8 +277,7 @@ app.post(
       res.status(400).json({ success: false, message: '用户名至少 2 位，密码至少 6 位' })
       return
     }
-    const exists = await repo.findUserByUsername(cleanUser)
-    if (exists) {
+    if (await repo.findUserByUsername(cleanUser)) {
       res.status(409).json({ success: false, message: `用户名「${cleanUser}」已被占用` })
       return
     }
@@ -320,8 +333,8 @@ app.post(
       usedInviteCode ? `通过邀请码 ${usedInviteCode} 注册并自动激活` : '自助注册，等待管理员审批',
     )
 
+    const pub = toPublicUser(newUser)
     if (status === 'active') {
-      const pub = toPublicUser(newUser)
       res.status(201).json({
         success: true,
         pendingApproval: false,
@@ -334,7 +347,6 @@ app.post(
         message: '注册成功并已自动激活！',
       })
     } else {
-      const pub = toPublicUser(newUser)
       res.status(201).json({
         success: true,
         pendingApproval: true,
@@ -369,12 +381,12 @@ app.get(
 
 app.get(
   '/api/wai/status',
-  asyncHandler(async (_req, res) => {
-    const [general, llamaBin, instances, jobs] = await Promise.all([
+  asyncHandler(async (req, res) => {
+    const isSuper = req.waiAuth!.realUser.role === 'super_admin'
+    const [general, llamaBin, instances] = await Promise.all([
       repo.getGeneral(),
       llamaManager.checkBinary(),
       repo.getLlamaInstances(),
-      jobQueue.listRecent(50),
     ])
     const runtimes = await Promise.all(instances.map((i) => llamaManager.getRuntime(i)))
     const runningLlamaCount = runtimes.filter((r) => r.status === 'running').length
@@ -382,20 +394,16 @@ app.get(
     res.json({
       ok: true,
       brandName: general.brandName || 'wAi',
-      version: '2.0.0-standalone',
+      version: '2.1.0-unified',
       dbDialect: db.dialect,
       dbLabel: db.label,
+      hasPgVector: db.hasPgVector,
+      hasSqliteFts5: db.hasSqliteFts5,
       llamaBin,
       runningLlamaCount,
       totalLlamaCount: instances.length,
       tokenScale: tokenManager.getScale(),
-      breakers: circuitBreakers.snapshots(),
-      jobSummary: {
-        queued: jobs.filter((j) => j.status === 'queued').length,
-        running: jobs.filter((j) => j.status === 'running').length,
-        completed: jobs.filter((j) => j.status === 'completed').length,
-        dead: jobs.filter((j) => j.status === 'dead' || j.status === 'failed').length,
-      },
+      breakers: isSuper ? circuitBreakers.snapshots() : [],
     })
   }),
 )
@@ -486,13 +494,7 @@ app.put(
 
 // ==================== Departments, Users & Invites ====================
 
-app.get(
-  '/api/wai/departments',
-  asyncHandler(async (_req, res) => {
-    const departments = await repo.listDepartments()
-    res.json({ departments })
-  }),
-)
+app.get('/api/wai/departments', asyncHandler(async (_req, res) => res.json({ departments: await repo.listDepartments() })))
 
 app.post(
   '/api/wai/departments',
@@ -598,7 +600,7 @@ app.put(
       status: ['active', 'pending', 'disabled'].includes(b.status) ? b.status : target.status,
     }
     await repo.updateUser(updated)
-    await repo.addAudit(req.waiAuth!.realUser.id, req.waiAuth!.realUser.displayName, 'user.update', updated.username, `更新权限 role=${updated.role} L${updated.clearanceLevel} status=${updated.status}`)
+    await repo.addAudit(req.waiAuth!.realUser.id, req.waiAuth!.realUser.displayName, 'user.update', updated.username, `更新权限 role=${updated.role} L${updated.clearanceLevel}`)
     res.json({ success: true, user: toPublicUser(updated) })
   }),
 )
@@ -721,7 +723,7 @@ app.delete(
   }),
 )
 
-// ==================== Knowledge Documents, Async Ingestion & Shared Space ====================
+// ==================== Knowledge Documents, Full-Content Idempotent Async Ingest & Shared Space ====================
 
 app.get(
   '/api/wai/documents',
@@ -764,9 +766,7 @@ app.get(
         isCrossDeptShare: access.isCrossDeptShare,
         canManageAcl: canManageDocAcl(user, doc),
       }
-      if (access.isCrossDeptShare) {
-        sharedWithMe.push(enriched)
-      }
+      if (access.isCrossDeptShare) sharedWithMe.push(enriched)
       if (
         doc.acl.sharedDepts.length > 0 &&
         (user.role === 'super_admin' || userDepts.includes(doc.ownerDeptId) || doc.ownerId === user.id)
@@ -793,6 +793,7 @@ app.post(
       return
     }
     const kbId = String(b.kbId || 'kb-1')
+    const folderPath = String(b.folderPath || '').trim()
     const chunkMode = b.chunkMode === 'standard' ? 'standard' : 'acl'
     const rawContent = String(b.sampleContent || b.content || b.rawContent || '')
     const ownerDeptId =
@@ -823,23 +824,29 @@ app.post(
       },
     }
 
+    // Full-content SHA-256 idempotency (zero prefix-collision risk!)
+    const contentSha256 = crypto.createHash('sha256').update(rawContent).digest('hex')
     const idempotencyKey =
       typeof b.idempotencyKey === 'string' && b.idempotencyKey.trim()
         ? b.idempotencyKey.trim()
         : `doc:${crypto
             .createHash('sha256')
-            .update(`${user.id}|${kbId}|${name}|${rawContent.slice(0, 512)}`)
+            .update(`${user.id}|${kbId}|${folderPath}|${name}|${contentSha256}`)
             .digest('hex')
-            .slice(0, 20)}`
+            .slice(0, 24)}`
 
     const docId = `doc-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`
     const { job, deduplicated } = await jobQueue.enqueue({
       type: 'doc.ingest',
       idempotencyKey,
+      contentSha256,
       createdBy: user.username,
+      ownerUserId: user.id,
+      ownerDeptId,
       payload: {
         docId,
         kbId,
+        folderPath,
         name,
         origin: b.origin === 'cloud' ? 'cloud' : 'local',
         platform: String(b.platform || '本地上传'),
@@ -857,6 +864,7 @@ app.post(
       const placeholder: KnowledgeDocRecord = {
         id: docId,
         kbId,
+        folderPath,
         name,
         origin: b.origin === 'cloud' ? 'cloud' : 'local',
         platform: String(b.platform || '本地上传'),
@@ -871,13 +879,13 @@ app.post(
         updatedAt: new Date().toISOString(),
       }
       await repo.upsertDocument(placeholder)
-      res.status(202).json({ success: true, deduplicated: false, document: placeholder, job })
+      res.status(202).json({ success: true, deduplicated: false, document: placeholder, job: { id: job.id, status: job.status } })
       return
     }
 
     const existingDocId = String((job.payload as any)?.docId || docId)
     const existingDoc = await repo.findDocument(existingDocId)
-    res.status(200).json({ success: true, deduplicated: true, document: existingDoc, job })
+    res.status(200).json({ success: true, deduplicated: true, document: existingDoc, job: { id: job.id, status: job.status } })
   }),
 )
 
@@ -922,10 +930,9 @@ app.put(
       user.displayName,
       'doc.acl_update',
       doc.name,
-      `更新 ACL (mode=${nextChunkMode}, vis=${nextAcl.visibility}, L${nextAcl.securityLevel}, shared=[${nextAcl.sharedDepts.join(',')}])`,
+      `更新 ACL (mode=${nextChunkMode}, vis=${nextAcl.visibility}, L${nextAcl.securityLevel})`,
     )
-    const updated = await repo.findDocument(doc.id)
-    res.json({ success: true, document: updated })
+    res.json({ success: true, document: await repo.findDocument(doc.id) })
   }),
 )
 
@@ -952,17 +959,10 @@ app.post(
     }
     await repo.updateDocumentAndChunksAcl(doc.id, doc.chunkMode, nextAcl)
     await repo.resetDlpForDoc(doc.id)
-    await repo.addAudit(
-      user.id,
-      user.displayName,
-      'doc.revoke_share',
-      doc.name,
-      targetDeptId ? `撤回对部门 ${targetDeptId} 的跨部门共享` : '一键撤回全部跨部门共享，关联派生记忆实时失效',
-    )
-    const updated = await repo.findDocument(doc.id)
+    await repo.addAudit(user.id, user.displayName, 'doc.revoke_share', doc.name, '撤回跨部门共享，关联记忆实时失效')
     res.json({
       success: true,
-      document: updated,
+      document: await repo.findDocument(doc.id),
       message: targetDeptId ? '已撤回该部门共享权限，关联记忆立即失效' : '已撤回全部跨部门共享，关联记忆立即失效',
     })
   }),
@@ -987,13 +987,13 @@ app.delete(
   }),
 )
 
-// ==================== Hybrid RAG Search (ACL Pre-Filter + Vector + BM25 + RRF + Rerank + SQL DLP) ====================
+// ==================== Hybrid RAG Search ====================
 
 app.post(
   '/api/wai/rag/search',
   asyncHandler(async (req, res) => {
     const user = req.waiAuth!.effectiveUser
-    const { query, kbIds, includeSharedSpace = true, topK = 5 } = req.body || {}
+    const { query, kbIds, includeSharedSpace = true, scope, maxAllowedSecurityLevel, topK = 5 } = req.body || {}
     if (!query || !String(query).trim()) {
       res.status(400).json({ success: false, message: '检索内容不能为空' })
       return
@@ -1003,9 +1003,12 @@ app.post(
       query: String(query),
       kbIds: Array.isArray(kbIds) ? kbIds.map(String) : undefined,
       includeSharedSpace: Boolean(includeSharedSpace),
+      scope,
+      maxAllowedSecurityLevel: [1, 2, 3, 4].includes(Number(maxAllowedSecurityLevel))
+        ? (Number(maxAllowedSecurityLevel) as ClearanceLevel)
+        : 4,
       topK: Math.min(20, Math.max(1, Number(topK) || 5)),
     })
-    // Strict Zero-Existence-Disclosure: NEVER return denied/filtered counts!
     res.json({
       success: true,
       hits: result.hits,
@@ -1013,27 +1016,26 @@ app.post(
       retrievalEngine: result.retrievalEngine,
       rerankEngine: result.rerankEngine,
       dlpTriggeredCount: result.dlpTriggeredCount,
+      latencyMs: result.latencyMs,
     })
   }),
 )
 
-// ==================== Long-Term Memory (Source-Tracked + Read-Time Re-Verification) ====================
+// ==================== Long-Term Memory (Resource-Level Auth Fixed!) ====================
 
 app.get(
   '/api/wai/memory',
   asyncHandler(async (req, res) => {
     const user = req.waiAuth!.effectiveUser
     const [policy, evaluated] = await Promise.all([repo.getMemoryPolicy(), evaluateUserMemories(user)])
-    res.json({
-      policy,
-      items: evaluated.allOwned,
-      activeCount: evaluated.injectable.length,
-    })
+    res.json({ policy, items: evaluated.allOwned, activeCount: evaluated.injectable.length })
   }),
 )
 
+// Fixed Resource-Level Auth: updating global memory security policy requires Super Admin!
 app.put(
   '/api/wai/memory',
+  requireSuperAdmin,
   asyncHandler(async (req, res) => {
     const cur = await repo.getMemoryPolicy()
     const b = req.body || {}
@@ -1041,9 +1043,7 @@ app.put(
       enabled: typeof b.enabled === 'boolean' ? b.enabled : cur.enabled,
       autoExtract: typeof b.autoExtract === 'boolean' ? b.autoExtract : cur.autoExtract,
       maxInjectItems:
-        typeof b.maxInjectItems === 'number'
-          ? Math.min(50, Math.max(1, Math.round(b.maxInjectItems)))
-          : cur.maxInjectItems,
+        typeof b.maxInjectItems === 'number' ? Math.min(50, Math.max(1, Math.round(b.maxInjectItems))) : cur.maxInjectItems,
       blockUntrackedSensitive:
         typeof b.blockUntrackedSensitive === 'boolean' ? b.blockUntrackedSensitive : cur.blockUntrackedSensitive,
     }
@@ -1089,7 +1089,7 @@ app.delete(
   }),
 )
 
-// ==================== Real Tokenizer Counting & Context Compaction ====================
+// ==================== Exact Tokenizer & Context Compaction (with Cold History Archiving!) ====================
 
 app.post(
   '/api/wai/context/count',
@@ -1102,267 +1102,43 @@ app.post(
     const runningChat = await llamaManager.findRunningByRole('chat')
     if (runningChat) {
       const exact = await tokenManager.countExactViaLlama(llamaManager.getBaseUrl(runningChat), combined, runningChat.apiKey)
-      res.json({
-        success: true,
-        tokens: exact.tokens,
-        method: exact.method,
-        scale: tokenManager.getScale(),
-      })
+      res.json({ success: true, tokens: exact.tokens, method: exact.method, scale: tokenManager.getScale() })
       return
     }
-    res.json({
-      success: true,
-      tokens: tokenManager.countScaled(combined),
-      method: 'bpe_calibrated',
-      scale: tokenManager.getScale(),
-    })
+    res.json({ success: true, tokens: tokenManager.countScaled(combined), method: 'bpe_calibrated', scale: tokenManager.getScale() })
   }),
 )
 
 app.post(
   '/api/wai/context/compact',
   asyncHandler(async (req, res) => {
-    const { messages, previousSummary, keepRecent } = req.body || {}
+    const { messages, previousSummary, keepRecent, sessionId } = req.body || {}
     const result = await compactConversation({
       messages: Array.isArray(messages) ? (messages as CompactableMessage[]) : [],
       previousSummary: typeof previousSummary === 'string' ? previousSummary : '',
       keepRecent: typeof keepRecent === 'number' ? keepRecent : undefined,
+      sessionId: typeof sessionId === 'string' ? sessionId : undefined,
+      ownerUserId: req.waiAuth!.effectiveUser.id,
     })
     res.json({ success: true, ...result })
   }),
 )
 
-// ==================== Standalone Hybrid-RAG Chat with Stable Prompt Cache Ordering ====================
-
-app.post(
-  '/api/wai/chat',
-  asyncHandler(async (req, res) => {
-    const user = req.waiAuth!.effectiveUser
-    const {
-      messages = [],
-      kbIds,
-      includeSharedSpace = true,
-      useRag = true,
-      useMemory = true,
-      contextSummary = '',
-      systemPrompt = '',
-      reasoningEffort = 'auto',
-      temperature = 0.4,
-      instanceId,
-    } = req.body || {}
-
-    const incomingMsgs: Array<{ role: 'user' | 'assistant' | 'system'; content: string }> = Array.isArray(messages)
-      ? messages.filter((m: any) => m && typeof m.content === 'string')
-      : []
-    const lastUserMsg = [...incomingMsgs].reverse().find((m) => m.role === 'user')
-    const queryText = lastUserMsg?.content?.trim() || ''
-
-    // 1. Run Hybrid RAG Search (ACL Pre-Filter -> Vector + BM25 + RRF -> Rerank -> SQL DLP)
-    let ragResult: Awaited<ReturnType<typeof hybridSearchAuthorized>> = {
-      hits: [],
-      retrievalEngine: 'disabled',
-      dlpTriggeredCount: 0,
-    }
-    if (useRag && queryText) {
-      ragResult = await hybridSearchAuthorized({
-        user,
-        query: queryText,
-        kbIds: Array.isArray(kbIds) ? kbIds.map(String) : undefined,
-        includeSharedSpace: Boolean(includeSharedSpace),
-        topK: 5,
-      })
-    }
-
-    // 2. Evaluate Read-Time Verified Long-Term Memories (sorted deterministically for Prompt Cache!)
-    const memoryPolicy = await repo.getMemoryPolicy()
-    let injectedMemories: Array<{ id: string; content: string; category: string }> = []
-    if (useMemory && memoryPolicy.enabled) {
-      const memEval = await evaluateUserMemories(user)
-      injectedMemories = [...memEval.injectable]
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-        .slice(0, memoryPolicy.maxInjectItems)
-        .map((m) => ({ id: m.id, content: m.content, category: m.category }))
-    }
-
-    // 3. STRICT PROMPT CACHE ORDERING:
-    //    Static Prefix (in leading system message) =
-    //      [Static System Prompt] -> [Verified Long-Term Memory Snapshot] -> [Compacted Context Checkpoint]
-    //    NEVER put per-turn dynamic RAG chunks inside the leading system prefix!
-    const staticParts: string[] = [
-      systemPrompt?.trim() ||
-        '你是 wAi 企业知识库智能助手。请严格基于用户提供的授权参考资料作答，在结论后使用 [1]、[2] 标注引用来源；如资料中未提及，请诚实说明，禁止编造。',
-    ]
-    if (injectedMemories.length > 0) {
-      staticParts.push(
-        '【已验证长期记忆快照】\n' +
-          injectedMemories.map((m, i) => `${i + 1}. [${m.category}] ${m.content}`).join('\n'),
-      )
-    }
-    if (contextSummary && String(contextSummary).trim()) {
-      staticParts.push(`【历史上下文压缩检查点】\n${String(contextSummary).trim()}`)
-    }
-    const staticSystemPrefix = staticParts.join('\n\n')
-    const promptPrefixFingerprint = crypto
-      .createHash('sha256')
-      .update(staticSystemPrefix)
-      .digest('hex')
-      .slice(0, 12)
-
-    // Build messages array: [staticSystemPrefix, ...priorHistory, finalUserWithDynamicRag]
-    const priorHistory = incomingMsgs.slice(0, -1).map((m) => ({ role: m.role, content: m.content }))
-    let finalUserContent = queryText
-    if (ragResult.hits.length > 0) {
-      const ragBlock = ragResult.hits
-        .map(
-          (h, idx) =>
-            `[${idx + 1}] 《${h.docName}》(${h.page}, ${h.sourceLabel}${h.dlpNotice ? `, DLP:${h.dlpNotice}` : ''})\n${h.snippet}`,
-        )
-        .join('\n\n')
-      finalUserContent = `【本轮授权知识库检索片段（动态附着于最新提问，保持静态前缀缓存稳定）】\n${ragBlock}\n\n【用户问题】\n${queryText}`
-    }
-
-    const finalMessages = [
-      { role: 'system' as const, content: staticSystemPrefix },
-      ...priorHistory,
-      { role: 'user' as const, content: finalUserContent },
-    ]
-
-    const estimatedPromptTokens = tokenManager.countScaled(
-      finalMessages.map((m) => `${m.role}: ${m.content}`).join('\n'),
-    )
-
-    // 4. Resolve Active Chat Inference Endpoint (local llama.cpp -> configured OpenAI-compatible Chat model -> RAG summary fallback)
-    const instances = await repo.getLlamaInstances()
-    let targetLlama = instanceId
-      ? instances.find((i) => i.id === instanceId && llamaManager.getRuntimeSync(i.id).status === 'running')
-      : undefined
-    if (!targetLlama) targetLlama = await llamaManager.findRunningByRole('chat')
-
-    const models = await repo.getModels()
-    const externalChat = models.find((m) => m.type === 'Chat' && m.source === 'OpenAI 兼容' && m.endpoint)
-
-    const effort = (['none', 'auto', 'minimal', 'low', 'medium', 'high', 'max'].includes(reasoningEffort)
-      ? reasoningEffort
-      : 'auto') as ReasoningEffort
-    const thinkingBudget = getThinkingBudgetTokens(effort)
-
-    let reply = ''
-    let thinking = ''
-    let modelUsed = 'rag-direct-synthesis'
-    let usage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined
-
-    if (targetLlama || externalChat) {
-      const endpoint = targetLlama
-        ? `${llamaManager.getBaseUrl(targetLlama)}/v1/chat/completions`
-        : `${externalChat!.endpoint.replace(/\/+$/, '')}/chat/completions`
-      const apiKey = targetLlama?.apiKey || externalChat?.apiKey || ''
-      const serviceKey = targetLlama ? `llama:${targetLlama.id}` : `model:${externalChat!.id}`
-      modelUsed = targetLlama
-        ? llamaManager.getRuntimeSync(targetLlama.id).loadedModel || targetLlama.name
-        : externalChat!.name
-
-      const payload: Record<string, unknown> = {
-        model: modelUsed,
-        messages: finalMessages,
-        temperature: Number(temperature) || 0.4,
-        stream: false,
-      }
-      if (targetLlama) {
-        payload.chat_template_kwargs = { enable_thinking: effort !== 'none' }
-        if (thinkingBudget > 0) payload.reasoning_budget = thinkingBudget
-      } else if (effort !== 'none' && effort !== 'auto') {
-        payload.reasoning_effort = effort
-      }
-
-      const completion: any = await circuitBreakers.execute(serviceKey, () =>
-        withRetry(async () => {
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-          if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`
-          const r = await fetch(endpoint, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(90000),
-          })
-          if (!r.ok) {
-            const errText = await r.text().catch(() => '')
-            throw new Error(`推理节点返回 HTTP ${r.status}: ${errText.slice(0, 200)}`)
-          }
-          return r.json()
-        }, { maxAttempts: 2 }),
-      )
-
-      const msg = completion?.choices?.[0]?.message || {}
-      let rawContent = String(msg.content || '')
-      thinking = String(msg.reasoning_content || msg.reasoning || '')
-
-      const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/i)
-      if (thinkMatch) {
-        if (!thinking) thinking = thinkMatch[1].trim()
-        rawContent = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
-      }
-      reply = rawContent || '（模型返回为空）'
-      usage = completion?.usage
-
-      if (usage?.prompt_tokens && usage.prompt_tokens > 0) {
-        tokenManager.recordCalibrationSample(estimatedPromptTokens, usage.prompt_tokens)
-      }
-    } else {
-      // Offline / No LLM Started Fallback: grounded RAG synthesis so workspace stays usable immediately
-      if (ragResult.hits.length > 0) {
-        reply =
-          `当前未检测到运行中的 Chat 推理节点（可在「设置中心 → llama.cpp 引擎」启动本地 GGUF 模型或在「模型管理」配置 OpenAI 兼容接口）。\n\n` +
-          `以下为您已通过 ACL 权限校验并由混合检索（${ragResult.retrievalEngine}）命中的最相关授权内容：\n\n` +
-          ragResult.hits
-            .map(
-              (h, idx) =>
-                `**[${idx + 1}] 《${h.docName}》**（${h.page} · 向量 ${h.vectorScore} / BM25 ${h.bm25Score}${
-                  h.dlpNotice ? ` · 🛡️ ${h.dlpNotice}` : ''
-                }）\n> ${h.snippet}`,
-            )
-            .join('\n\n')
-      } else {
-        reply =
-          '当前未检测到运行中的 Chat 推理节点，且授权知识库中暂未检索到与该问题直接匹配的文档片段。\n\n建议：\n1. 在「知识库」上传文档并完成向量入库；\n2. 在「设置中心 → llama.cpp 引擎」加载本地 GGUF 模型后即可开启完整大模型推理对话。'
-      }
-    }
-
-    res.json({
-      success: true,
-      reply,
-      thinking,
-      model: modelUsed,
-      citations: ragResult.hits,
-      retrievalEngine: ragResult.retrievalEngine,
-      rerankEngine: ragResult.rerankEngine,
-      dlpTriggeredCount: ragResult.dlpTriggeredCount,
-      injectedMemoryCount: injectedMemories.length,
-      promptPrefixFingerprint,
-      estimatedPromptTokens,
-      tokenScale: tokenManager.getScale(),
-      usage,
-    })
-  }),
-)
-
-// ==================== Async Jobs & Circuit Breaker Observability ====================
+// ==================== Resource-Level Authorized Jobs ====================
 
 app.get(
   '/api/wai/jobs',
   asyncHandler(async (req, res) => {
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 40))
-    const jobs = await jobQueue.listRecent(limit)
-    res.json({
-      jobs,
-      breakers: circuitBreakers.snapshots(),
-    })
+    const jobs = await jobQueue.listForUser(req.waiAuth!.effectiveUser, limit)
+    res.json({ jobs })
   }),
 )
 
 app.get(
   '/api/wai/jobs/:id',
   asyncHandler(async (req, res) => {
-    const job = await jobQueue.getById(String(req.params.id))
+    const job = await jobQueue.getForUser(String(req.params.id), req.waiAuth!.effectiveUser)
     if (!job) {
       res.status(404).json({ success: false, message: '任务不存在' })
       return
@@ -1371,90 +1147,9 @@ app.get(
   }),
 )
 
-// ==================== Models, Parsers, Storage & Cloud Connectors ====================
+// ==================== Parsers, Storage & Cloud Connectors ====================
 
-app.get(
-  '/api/wai/models',
-  asyncHandler(async (_req, res) => {
-    const models = await repo.getModels()
-    res.json({
-      models: models.map((m) => ({
-        ...m,
-        apiKey: m.apiKey ? `••••${m.apiKey.slice(-4)}` : '',
-      })),
-    })
-  }),
-)
-
-app.post(
-  '/api/wai/models',
-  requireSuperAdmin,
-  asyncHandler(async (req, res) => {
-    const b = req.body || {}
-    if (!b.name || !String(b.name).trim()) {
-      res.status(400).json({ success: false, message: '模型名称不能为空' })
-      return
-    }
-    const models = await repo.getModels()
-    const type: ModelConfigRecord['type'] = ['Chat', 'Embedding', 'Rerank', 'VLM'].includes(b.type) ? b.type : 'Chat'
-    const record: ModelConfigRecord = {
-      id: `m-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
-      name: String(b.name).trim(),
-      type,
-      source: ['llama.cpp', 'Ollama', 'OpenAI 兼容'].includes(b.source) ? b.source : 'OpenAI 兼容',
-      endpoint: String(b.endpoint || '').trim(),
-      apiKey: typeof b.apiKey === 'string' ? b.apiKey.trim() : '',
-      ctxSize: Number(b.ctxSize) || 32768,
-      isDefault: Boolean(b.isDefault) || !models.some((m) => m.type === type && m.isDefault),
-      createdAt: new Date().toISOString(),
-    }
-    if (record.isDefault) {
-      for (const m of models) {
-        if (m.type === type) m.isDefault = false
-      }
-    }
-    models.unshift(record)
-    await repo.setModels(models)
-    res.status(201).json({ success: true, model: { ...record, apiKey: record.apiKey ? '••••' : '' } })
-  }),
-)
-
-app.put(
-  '/api/wai/models/:id/default',
-  requireSuperAdmin,
-  asyncHandler(async (req, res) => {
-    const id = String(req.params.id)
-    const models = await repo.getModels()
-    const target = models.find((m) => m.id === id)
-    if (!target) {
-      res.status(404).json({ success: false, message: '模型不存在' })
-      return
-    }
-    for (const m of models) {
-      if (m.type === target.type) m.isDefault = m.id === id
-    }
-    await repo.setModels(models)
-    res.json({ success: true })
-  }),
-)
-
-app.delete(
-  '/api/wai/models/:id',
-  requireSuperAdmin,
-  asyncHandler(async (req, res) => {
-    const models = await repo.getModels()
-    const filtered = models.filter((m) => m.id !== String(req.params.id))
-    await repo.setModels(filtered)
-    res.json({ success: true })
-  }),
-)
-
-app.get(
-  '/api/wai/parsers',
-  asyncHandler(async (_req, res) => {
-    res.json({ parsers: await repo.getParsers() })
-  }),
-)
+app.get('/api/wai/parsers', asyncHandler(async (_req, res) => res.json({ parsers: await repo.getParsers() })))
 
 app.put(
   '/api/wai/parsers/:id',
@@ -1474,12 +1169,7 @@ app.put(
   }),
 )
 
-app.get(
-  '/api/wai/storages',
-  asyncHandler(async (_req, res) => {
-    res.json({ storages: await repo.getStorages() })
-  }),
-)
+app.get('/api/wai/storages', asyncHandler(async (_req, res) => res.json({ storages: await repo.getStorages() })))
 
 app.post(
   '/api/wai/storages',
@@ -1550,9 +1240,7 @@ app.put(
     if ([1, 2, 3, 4].includes(Number(b.defaultSecurityLevel))) {
       target.defaultSecurityLevel = Number(b.defaultSecurityLevel) as ClearanceLevel
     }
-    if (b.defaultChunkMode === 'standard' || b.defaultChunkMode === 'acl') {
-      target.defaultChunkMode = b.defaultChunkMode
-    }
+    if (b.defaultChunkMode === 'standard' || b.defaultChunkMode === 'acl') target.defaultChunkMode = b.defaultChunkMode
     if (typeof b.syncIntervalMinutes === 'number') target.syncIntervalMinutes = Math.max(5, b.syncIntervalMinutes)
     if (typeof b.parseAttachments === 'boolean') target.parseAttachments = b.parseAttachments
     await repo.setCloudConnectors(connectors)
@@ -1571,12 +1259,13 @@ app.post(
       res.status(404).json({ success: false, message: '云端连接器不存在' })
       return
     }
-    // 1-minute idempotency window avoids accidental double-clicks launching duplicate syncs
     const minuteSlot = Math.floor(Date.now() / 60000)
     const { job, deduplicated } = await jobQueue.enqueue({
       type: 'cloud.sync',
       idempotencyKey: `cloud-sync:${id}:${minuteSlot}`,
       createdBy: req.waiAuth!.realUser.username,
+      ownerUserId: req.waiAuth!.realUser.id,
+      ownerDeptId: req.waiAuth!.realUser.primaryDeptId,
       maxAttempts: 2,
       payload: {
         connectorId: id,
@@ -1587,40 +1276,22 @@ app.post(
     res.status(202).json({
       success: true,
       deduplicated,
-      job,
+      job: { id: job.id, status: job.status },
       message: deduplicated
-        ? `同步任务已在队列中 (${job.id})，已自动幂等去重`
-        : `已将「${target.name}」真实云端拉取任务推入异步队列 (${job.id})`,
+        ? `同步任务已在队列中，已自动幂等去重`
+        : `已启动「${target.name}」云端文档拉取同步`,
     })
   }),
 )
 
-// ==================== Audit Logs (Super Admin) ====================
+// ==================== Audit Logs & Local Engines (Super Admin) ====================
 
 app.get(
   '/api/wai/audit-logs',
   requireSuperAdmin,
   asyncHandler(async (req, res) => {
     const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 60))
-    const logs = await repo.listAuditLogs(limit)
-    res.json({ logs })
-  }),
-)
-
-// ==================== llama.cpp & Ollama Local Inference Engine (Super Admin) ====================
-
-app.get(
-  '/api/wai/llama/status',
-  requireSuperAdmin,
-  asyncHandler(async (_req, res) => {
-    const [binary, instances] = await Promise.all([llamaManager.checkBinary(), repo.getLlamaInstances()])
-    const enriched = await Promise.all(
-      instances.map(async (inst) => ({
-        ...inst,
-        runtime: await llamaManager.getRuntime(inst),
-      })),
-    )
-    res.json({ binary, instances: enriched })
+    res.json({ logs: await repo.listAuditLogs(limit) })
   }),
 )
 
@@ -1645,8 +1316,7 @@ app.post(
   requireSuperAdmin,
   asyncHandler(async (req, res) => {
     const dirs = Array.isArray(req.body?.dirs) ? req.body.dirs.map(String) : undefined
-    const result = await llamaManager.scanGgufDirectories(dirs)
-    res.json(result)
+    res.json(await llamaManager.scanGgufDirectories(dirs))
   }),
 )
 
@@ -1698,16 +1368,13 @@ app.put(
       res.status(404).json({ success: false, message: '实例不存在' })
       return
     }
-    const b = req.body || {}
-    const updated: LlamaInstanceConfig = {
-      ...list[idx],
-      ...b,
-      id,
-      updatedAt: new Date().toISOString(),
-    }
+    const updated: LlamaInstanceConfig = { ...list[idx], ...(req.body || {}), id, updatedAt: new Date().toISOString() }
     list[idx] = updated
     await repo.setLlamaInstances(list)
-    res.json({ success: true, instance: { ...updated, runtime: await llamaManager.getRuntime(updated) } })
+    res.json({
+      success: true,
+      instance: { ...updated, baseUrl: llamaManager.getBaseUrl(updated), runtime: await llamaManager.getRuntime(updated) },
+    })
   }),
 )
 
@@ -1723,49 +1390,11 @@ app.delete(
   }),
 )
 
-app.post(
-  '/api/wai/llama/instances/:id/start',
-  requireSuperAdmin,
-  asyncHandler(async (req, res) => {
-    const runtime = await llamaManager.startInstance(String(req.params.id))
-    res.json({ success: true, runtime })
-  }),
-)
-
-app.post(
-  '/api/wai/llama/instances/:id/stop',
-  requireSuperAdmin,
-  asyncHandler(async (req, res) => {
-    const runtime = await llamaManager.stopInstance(String(req.params.id))
-    res.json({ success: true, runtime })
-  }),
-)
-
-app.post(
-  '/api/wai/llama/instances/:id/probe',
-  requireSuperAdmin,
-  asyncHandler(async (req, res) => {
-    const runtime = await llamaManager.probeInstance(String(req.params.id))
-    res.json({ success: true, runtime })
-  }),
-)
-
-app.get(
-  '/api/wai/llama/instances/:id/logs',
-  requireSuperAdmin,
-  (req, res) => {
-    res.json({ logs: llamaManager.getLogs(String(req.params.id)) })
-  },
-)
-
-app.post(
-  '/api/wai/llama/instances/:id/register-model',
-  requireSuperAdmin,
-  asyncHandler(async (req, res) => {
-    const result = await llamaManager.registerToModelCatalog(String(req.params.id))
-    res.json(result)
-  }),
-)
+app.post('/api/wai/llama/instances/:id/start', requireSuperAdmin, asyncHandler(async (req, res) => res.json({ success: true, runtime: await llamaManager.startInstance(String(req.params.id)) })))
+app.post('/api/wai/llama/instances/:id/stop', requireSuperAdmin, asyncHandler(async (req, res) => res.json({ success: true, runtime: await llamaManager.stopInstance(String(req.params.id)) })))
+app.post('/api/wai/llama/instances/:id/probe', requireSuperAdmin, asyncHandler(async (req, res) => res.json({ success: true, runtime: await llamaManager.probeInstance(String(req.params.id)) })))
+app.get('/api/wai/llama/instances/:id/logs', requireSuperAdmin, (req, res) => res.json({ logs: llamaManager.getLogs(String(req.params.id)) }))
+app.post('/api/wai/llama/instances/:id/register-model', requireSuperAdmin, asyncHandler(async (req, res) => res.json(await llamaManager.registerToModelCatalog(String(req.params.id)))))
 
 app.get(
   '/api/wai/ollama/status',
@@ -1780,21 +1409,15 @@ app.get(
         return
       }
       const data: any = await r.json()
-      res.json({
-        connected: true,
-        baseUrl: base,
-        models: Array.isArray(data?.models) ? data.models : [],
-      })
+      res.json({ connected: true, baseUrl: base, models: Array.isArray(data?.models) ? data.models : [] })
     } catch (err: any) {
-      res.json({
-        connected: false,
-        baseUrl: base,
-        models: [],
-        error: err?.name === 'TimeoutError' ? '连接超时' : String(err?.message || '未连接'),
-      })
+      res.json({ connected: false, baseUrl: base, models: [], error: err?.name === 'TimeoutError' ? '连接超时' : String(err?.message || '未连接') })
     }
   }),
 )
+
+// ==================== Register Unified Agent, Skills, MCP, Sessions, SSE Chat & Eval Routes ====================
+registerAgentRoutes(app)
 
 // ==================== Serve Built Frontend SPA ====================
 const webDistDir = path.resolve(__dirname, '../../web/dist')
@@ -1818,18 +1441,16 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   })
 })
 
-// ==================== Boot Sequence ====================
 async function bootstrap() {
+  if (IS_USING_DEFAULT_SECRET) {
+    console.warn('[wAi Security] WAI_AUTH_SECRET 未配置，当前使用本地开发默认密钥；生产部署请务必在环境变量中设置强随机密钥。')
+  }
   await repo.init()
   await jobQueue.start()
 
   const server = app.listen(PORT, HOST, () => {
-    console.log(`[wAi] Enterprise Knowledge Workspace running on http://${HOST}:${PORT}`)
-    console.log(`[wAi] Persistence: ${db.label}`)
-    const lanIps = getLanIps()
-    if (lanIps.length) {
-      console.log(`[wAi] LAN URL: http://${lanIps[0]}:${PORT}`)
-    }
+    console.log(`[wAi] Enterprise AI Knowledge Workspace running on http://${HOST}:${PORT}`)
+    console.log(`[wAi] Persistence: ${db.label} (pgvector=${db.hasPgVector}, fts5=${db.hasSqliteFts5})`)
   })
 
   const gracefulExit = async () => {
