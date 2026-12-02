@@ -167,7 +167,7 @@
             <Menu class="w-4 h-4" />
           </button>
           <h1 class="text-sm font-semibold truncate">{{ currentTitle }}</h1>
-          <span class="hidden sm:inline text-xs text-slate-500 truncate">· {{ currentSubtitle }}</span>
+          <span v-if="currentSubtitle" class="hidden sm:inline text-xs text-slate-500 truncate">· {{ currentSubtitle }}</span>
         </div>
 
         <div class="flex items-center gap-2 flex-shrink-0 text-xs">
@@ -250,7 +250,7 @@ const currentTitle = computed(() => {
 
 const currentSubtitle = computed(() => {
   switch (store.currentView) {
-    case 'chat': return 'Hybrid 向量+BM25+Rerank · 切片 ACL 硬过滤 · 静态前缀 Prompt Cache'
+    case 'chat': return ''
     case 'kb': return '部门知识库与跨部门受控共享空间'
     default: return '账号与部门权限 · 长期记忆 · llama.cpp · 解析与存储'
   }
