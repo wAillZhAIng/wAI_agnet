@@ -1,0 +1,13 @@
+{
+  "name": "wai-rag-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "wAi — 知识库工作台与本地 llama.cpp 推理托管平台",
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix web install",
+    "dev:server": "npm --prefix server run dev",
+    "dev:web": "npm --prefix web run dev",
+    "build": "npm --prefix server run build && npm --prefix web run build",
+    "start": "npm --prefix server run start"
+  }
+}

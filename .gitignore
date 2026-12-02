@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+server/node_modules/
+web/node_modules/
+
+# Build outputs
+dist/
+server/dist/
+web/dist/
+
+# Local environment & secrets (NEVER commit)
+.env
+.env.local
+.env.*.local
+
+# Persistent runtime data (users, hashed passwords, documents, chunks, audit logs)
+data/
+*.db
+*.sqlite
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
