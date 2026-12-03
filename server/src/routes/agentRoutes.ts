@@ -878,6 +878,30 @@ export function registerAgentRoutes(app: Express) {
     }),
   )
 
+  app.put(
+    '/api/wai/sessions/:id',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      const session = await repo.findSessionForUser(String(req.params.id), user.id)
+      if (!session) {
+        res.status(404).json({ success: false, message: '会话不存在或无权修改' })
+        return
+      }
+      const title = String(req.body?.title || '').trim().slice(0, 60)
+      if (!title) {
+        res.status(400).json({ success: false, message: '对话名称不能为空' })
+        return
+      }
+      const updated = {
+        ...session,
+        title,
+        updatedAt: new Date().toISOString(),
+      }
+      await repo.upsertSession(updated)
+      res.json({ success: true, session: updated })
+    }),
+  )
+
   app.delete(
     '/api/wai/sessions/:id',
     asyncHandler(async (req, res) => {

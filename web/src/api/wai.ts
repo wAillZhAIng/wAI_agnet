@@ -749,6 +749,11 @@ export const waiApi = {
     requestJson<{ session: SessionRecord; messages: any[]; pinnedFacts: PinnedFactRecord[]; archives: MessageArchiveRecord[] }>(
       `/api/wai/sessions/${id}`,
     ),
+  renameSession: (id: string, title: string) =>
+    requestJson<{ success: boolean; session: SessionRecord }>(`/api/wai/sessions/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ title }),
+    }),
   deleteSession: (id: string) => requestJson<{ success: boolean }>(`/api/wai/sessions/${id}`, { method: 'DELETE' }),
   addPinnedFact: (sessionId: string, content: string) =>
     requestJson<{ success: boolean; fact: PinnedFactRecord }>(`/api/wai/sessions/${sessionId}/pinned-facts`, {

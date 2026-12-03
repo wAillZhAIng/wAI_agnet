@@ -463,6 +463,33 @@ export const useWaiStore = defineStore('wai', () => {
     currentView.value = 'chat'
   }
 
+  async function renameSession(id: string, newTitle: string) {
+    const clean = newTitle.trim().slice(0, 60)
+    if (!clean) return
+    const target = sessions.value.find((s) => s.id === id)
+    if (!target) return
+    if (target.persisted) {
+      await waiApi.renameSession(id, clean)
+    }
+    target.title = clean
+    showToast('对话已重命名')
+  }
+
+  async function deleteSession(id: string) {
+    const target = sessions.value.find((s) => s.id === id)
+    if (!target) return
+    if (target.persisted) {
+      await waiApi.deleteSession(id)
+    }
+    sessions.value = sessions.value.filter((s) => s.id !== id)
+    if (!sessions.value.length) {
+      createSession()
+    } else if (activeSessionId.value === id) {
+      await selectSession(sessions.value[0].id)
+    }
+    showToast('已删除对话记录')
+  }
+
   async function refreshAll() {
     applyTheme()
     if (!authenticated.value) return
@@ -625,5 +652,7 @@ export const useWaiStore = defineStore('wai', () => {
     setReasoningEffort,
     createSession,
     selectSession,
+    renameSession,
+    deleteSession,
   }
 })

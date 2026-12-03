@@ -70,19 +70,103 @@
         </button>
       </div>
       <div class="flex-1 overflow-y-auto subtle-scroll px-3 space-y-0.5">
-        <button
+        <div
           v-for="s in store.sessions"
           :key="s.id"
-          @click="selectSessionAndClose(s.id)"
-          class="w-full text-left px-2.5 py-2 rounded-lg text-xs truncate transition-colors"
+          class="group relative flex items-center gap-1 rounded-lg text-xs transition-colors"
           :class="
             store.currentView === 'chat' && store.activeSessionId === s.id
               ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-medium'
               : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
           "
         >
-          {{ s.title }}
-        </button>
+          <!-- Inline Rename Input -->
+          <div v-if="renamingSessionId === s.id" class="flex-1 flex items-center gap-1 px-1.5 py-1 min-w-0">
+            <input
+              ref="renameInputRef"
+              v-model="renameTitleDraft"
+              maxlength="60"
+              @keydown.enter.prevent="commitRenameSession(s.id)"
+              @keydown.esc.prevent="cancelRenameSession"
+              class="flex-1 min-w-0 px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-indigo-400 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+            />
+            <button
+              type="button"
+              @click="commitRenameSession(s.id)"
+              class="p-1 rounded text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 flex-shrink-0"
+              title="保存名称"
+            >
+              <Check class="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              @click="cancelRenameSession"
+              class="p-1 rounded text-slate-400 hover:text-slate-600 flex-shrink-0"
+              title="取消"
+            >
+              <X class="w-3 h-3" />
+            </button>
+          </div>
+
+          <!-- Inline Delete Confirmation -->
+          <div v-else-if="confirmDeleteSessionId === s.id" class="flex-1 flex items-center justify-between gap-1 px-2 py-1.5 min-w-0">
+            <span class="text-[11px] text-rose-600 dark:text-rose-400 truncate">确认删除此对话？</span>
+            <div class="flex items-center gap-1 flex-shrink-0">
+              <button
+                type="button"
+                @click="confirmDeleteSession(s.id)"
+                class="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] hover:bg-rose-500"
+              >
+                删除
+              </button>
+              <button
+                type="button"
+                @click="confirmDeleteSessionId = ''"
+                class="px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[10px] text-slate-500"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+
+          <!-- Normal Session Row with Hover Rename & Delete Icons -->
+          <template v-else>
+            <button
+              type="button"
+              @click="selectSessionAndClose(s.id)"
+              @dblclick.stop="startRenameSession(s.id, s.title)"
+              class="flex-1 min-w-0 text-left px-2.5 py-2 truncate"
+              :title="`${s.title}（双击可重命名）`"
+            >
+              {{ s.title }}
+            </button>
+            <div
+              class="flex items-center gap-0.5 pr-1 flex-shrink-0 transition-opacity"
+              :class="
+                store.currentView === 'chat' && store.activeSessionId === s.id
+                  ? 'opacity-100'
+                  : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+              "
+            >
+              <button
+                type="button"
+                @click.stop="startRenameSession(s.id, s.title)"
+                class="p-1 rounded text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-white/70 dark:hover:bg-slate-700/70"
+                title="重命名对话"
+              >
+                <Pencil class="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                @click.stop="askDeleteSession(s.id)"
+                class="p-1 rounded text-slate-400 hover:text-rose-500 hover:bg-white/70 dark:hover:bg-slate-700/70"
+                title="删除对话"
+              >
+                <Trash2 class="w-3 h-3" />
+              </button>
+            </div>
+          </template>
+        </div>
       </div>
 
       <!-- Footer: Account Identity + Super-Admin Perspective Switcher -->
@@ -192,17 +276,21 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import {
   BookOpen,
+  Check,
   Eye,
   LogOut,
   Menu,
   MessageSquare,
   Moon,
+  Pencil,
   Settings,
   Sparkles,
   Sun,
+  Trash2,
+  X,
 } from 'lucide-vue-next'
 import AgentsView from '@/components/AgentsView.vue'
 import ChatView from '@/components/ChatView.vue'
@@ -213,6 +301,10 @@ import { useWaiStore, type MainView } from '@/stores/wai'
 
 const store = useWaiStore()
 const mobileNavOpen = ref(false)
+const renamingSessionId = ref('')
+const renameTitleDraft = ref('')
+const confirmDeleteSessionId = ref('')
+const renameInputRef = ref<HTMLInputElement[] | HTMLInputElement | null>(null)
 
 const navItems = computed(() => [
   { key: 'chat' as MainView, label: '对话', icon: MessageSquare },
@@ -236,8 +328,54 @@ function go(view: MainView) {
 }
 
 function selectSessionAndClose(id: string) {
+  confirmDeleteSessionId.value = ''
   void store.selectSession(id)
   mobileNavOpen.value = false
+}
+
+async function startRenameSession(id: string, currentTitle: string) {
+  confirmDeleteSessionId.value = ''
+  renamingSessionId.value = id
+  renameTitleDraft.value = currentTitle
+  await nextTick()
+  const el = Array.isArray(renameInputRef.value) ? renameInputRef.value[0] : renameInputRef.value
+  el?.focus()
+  el?.select()
+}
+
+function cancelRenameSession() {
+  renamingSessionId.value = ''
+  renameTitleDraft.value = ''
+}
+
+async function commitRenameSession(id: string) {
+  const nextTitle = renameTitleDraft.value.trim()
+  if (!nextTitle) {
+    cancelRenameSession()
+    return
+  }
+  try {
+    await store.renameSession(id, nextTitle)
+  } catch (err: any) {
+    store.showToast(err?.message || '重命名失败')
+  } finally {
+    cancelRenameSession()
+  }
+}
+
+function askDeleteSession(id: string) {
+  renamingSessionId.value = ''
+  confirmDeleteSessionId.value = id
+}
+
+async function confirmDeleteSession(id: string) {
+  try {
+    await store.deleteSession(id)
+  } catch (err: any) {
+    store.showToast(err?.message || '删除对话失败')
+  } finally {
+    confirmDeleteSessionId.value = ''
+  }
 }
 
 function onSwitchPerspective(e: Event) {

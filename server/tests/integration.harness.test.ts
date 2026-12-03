@@ -1191,5 +1191,30 @@ describe(`Full Harness Integration Suite (${USE_PG ? 'PostgreSQL+pgvector' : 'SQ
     expect(mcpUpdated.json.server.name).toBe('已更新 MCP')
     expect(mcpUpdated.json.server.envKeys).toEqual(expect.arrayContaining(['X-Custom-Key', 'X-Tenant']))
     expect(mcpUpdated.json.tools.length).toBeGreaterThan(0)
+
+    // 8. Session Rename (PUT) & Delete (DELETE) strict owner isolation
+    const createdSess = await api('/api/wai/sessions', {
+      method: 'POST',
+      token: rdToken,
+      body: { title: '原始会话标题' },
+    })
+    expect(createdSess.status).toBe(201)
+    const testSessId = createdSess.json.session.id
+
+    // Another user CANNOT rename or delete rdToken's session
+    expect((await api(`/api/wai/sessions/${testSessId}`, { method: 'PUT', token: mktToken, body: { title: '非法改名' } })).status).toBe(404)
+    expect((await api(`/api/wai/sessions/${testSessId}`, { method: 'DELETE', token: mktToken })).status).toBe(404)
+
+    // Owner renames and deletes cleanly
+    const renamed = await api(`/api/wai/sessions/${testSessId}`, {
+      method: 'PUT',
+      token: rdToken,
+      body: { title: '架构讨论记录' },
+    })
+    expect(renamed.status).toBe(200)
+    expect(renamed.json.session.title).toBe('架构讨论记录')
+
+    expect((await api(`/api/wai/sessions/${testSessId}`, { method: 'DELETE', token: rdToken })).status).toBe(200)
+    expect((await api(`/api/wai/sessions/${testSessId}`, { token: rdToken })).status).toBe(404)
   })
 })
