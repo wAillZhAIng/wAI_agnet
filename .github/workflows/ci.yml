@@ -1,0 +1,77 @@
+name: wAi Harness CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  typecheck-build-and-sqlite-tests:
+    name: TypeCheck, Build & SQLite Harness Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            web/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          npm --prefix server ci
+          npm --prefix web ci
+
+      - name: TypeScript & Vue TypeCheck + Build
+        run: |
+          npm --prefix server run build
+          npm --prefix web run build
+
+      - name: Run Security, Fencing & SQLite Integration Tests
+        run: npm --prefix server test
+
+  postgres-pgvector-integration:
+    name: PostgreSQL + pgvector Integration & Concurrency Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: wai
+          POSTGRES_PASSWORD: wai_ci_password
+          POSTGRES_DB: wai_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U wai -d wai_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install & Build Server
+        run: |
+          npm --prefix server ci
+          npm --prefix server run build
+
+      - name: Run Integration Suite against PostgreSQL + pgvector
+        env:
+          TEST_DATABASE_URL: postgres://wai:wai_ci_password@127.0.0.1:5432/wai_ci
+        run: npx --prefix server vitest run tests/integration.harness.test.ts
+
+  docker-build:
+    name: Docker Image Build Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Production Docker Image
+        run: docker build -t wai-ci:verify .

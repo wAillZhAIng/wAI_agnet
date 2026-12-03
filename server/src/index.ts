@@ -30,7 +30,7 @@ import {
 } from './ragEngine.js'
 import { circuitBreakers } from './resilience.js'
 import { registerAgentRoutes } from './routes/agentRoutes.js'
-import { createRateLimiter, IS_USING_DEFAULT_SECRET } from './security/crypto.js'
+import { createRateLimiter, getAllowedCorsOrigins, validateSecurityStartup } from './security/crypto.js'
 import { repo } from './store.js'
 import { tokenManager } from './tokenizer.js'
 import type {
@@ -50,8 +50,30 @@ const app = express()
 const PORT = Number(process.env.WAI_PORT || 3800)
 const HOST = process.env.WAI_HOST || '0.0.0.0'
 
-app.use(cors())
+const allowedOrigins = getAllowedCorsOrigins()
+app.use(
+  cors({
+    origin(origin, cb) {
+      if (!origin) return cb(null, true) // Same-origin / CLI / non-browser requests
+      if (allowedOrigins === 'dev_local') {
+        if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return cb(null, true)
+        return cb(null, false)
+      }
+      return cb(null, allowedOrigins.includes(origin))
+    },
+    credentials: true,
+  }),
+)
 app.use(express.json({ limit: '12mb' }))
+
+app.get('/health', async (_req, res) => {
+  try {
+    await db.get(`SELECT 1 as ok`)
+    res.json({ ok: true, db: db.dialect, hasPgVector: db.hasPgVector, hasSqliteFts5: db.hasSqliteFts5 })
+  } catch (err: any) {
+    res.status(503).json({ ok: false, error: String(err?.message || err) })
+  }
+})
 
 const asyncHandler =
   (fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>) =>
@@ -108,9 +130,12 @@ jobQueue.register('doc.ingest', async (job, reportProgress) => {
     const chunkTexts = splitTextIntoChunks(raw, 650, 80)
     await reportProgress(50)
 
-    const { vectors, modelLabel } = await embedTexts(chunkTexts)
+    const { vectors, modelLabel, provider } = await embedTexts(chunkTexts, {
+      maxSecurityLevel: payload.acl.securityLevel,
+    })
     await reportProgress(80)
 
+    const embNow = new Date().toISOString()
     const chunks: KnowledgeChunkRecord[] = chunkTexts.map((txt, idx) => ({
       id: `chk-${payload.docId}-${idx + 1}`,
       docId: payload.docId,
@@ -122,6 +147,10 @@ jobQueue.register('doc.ingest', async (job, reportProgress) => {
       acl: payload.acl,
       embedding: vectors[idx],
       embeddingModel: modelLabel,
+      embeddingProvider: provider,
+      embeddingDim: vectors[idx]?.length || 0,
+      embeddingNormalized: true,
+      embeddingCreatedAt: embNow,
     }))
 
     const doc: KnowledgeDocRecord = {
@@ -226,6 +255,42 @@ app.get(
         createdByName: invite.createdByName,
       },
     })
+  }),
+)
+
+// One-time secure production admin bootstrap (ONLY enabled when zero users exist!)
+app.post(
+  '/api/wai/auth/bootstrap',
+  authRateLimiter,
+  asyncHandler(async (req, res) => {
+    const existing = await repo.listUsers()
+    if (existing.length > 0) {
+      res.status(403).json({ success: false, message: '系统已完成初始化，禁止重复调用 bootstrap' })
+      return
+    }
+    const { username = 'admin', password, displayName = '系统管理员' } = req.body || {}
+    if (!password || String(password).length < 10) {
+      res.status(400).json({ success: false, message: '管理员初始密码至少需要 10 位强口令' })
+      return
+    }
+    const now = new Date().toISOString()
+    const adminUser: WaiUserRecord = {
+      id: 'u-admin',
+      username: String(username).trim(),
+      displayName: String(displayName).trim() || '系统管理员',
+      passwordHash: hashPassword(String(password)),
+      role: 'super_admin',
+      clearanceLevel: 4,
+      primaryDeptId: 'dept-rd',
+      extraDeptIds: [],
+      status: 'active',
+      createdAt: now,
+    }
+    await repo.insertUser(adminUser)
+    await repo.addAudit(adminUser.id, adminUser.displayName, 'auth.bootstrap', adminUser.username, '完成一次性超级管理员初始化')
+    const token = signAuthToken(adminUser.id)
+    const pub = toPublicUser(adminUser)
+    res.status(201).json({ success: true, token, realUser: pub, effectiveUser: pub, isImpersonating: false, switchableUsers: [pub] })
   }),
 )
 
@@ -1112,13 +1177,57 @@ app.post(
 app.post(
   '/api/wai/context/compact',
   asyncHandler(async (req, res) => {
-    const { messages, previousSummary, keepRecent, sessionId } = req.body || {}
+    const user = req.waiAuth!.effectiveUser
+    const { messages, keepRecent, sessionId } = req.body || {}
+    let trustedPrevSummary = ''
+    let trustedPrevDocs: string[] = []
+    let verifiedSessionId: string | undefined
+
+    // Resource-level auth: NEVER allow compacting or archiving another user's session!
+    if (typeof sessionId === 'string' && sessionId.trim()) {
+      const sess = await repo.findSessionForUser(sessionId.trim(), user.id)
+      if (!sess) {
+        res.status(404).json({ success: false, message: '会话不存在或无权操作' })
+        return
+      }
+      verifiedSessionId = sess.id
+      trustedPrevSummary = sess.compactedSummary || ''
+      trustedPrevDocs = sess.compactedSourceDocIds || []
+    }
+
+    // Load messages from DB if session verified and client didn't pass messages; reject forged system/tool roles
+    let compactMessages: CompactableMessage[] = []
+    if (verifiedSessionId && (!Array.isArray(messages) || messages.length === 0)) {
+      const persisted = await repo.listSessionMessages(verifiedSessionId, false)
+      compactMessages = persisted
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
+        .map((m) => ({
+          id: m.id,
+          role: m.role as 'user' | 'assistant',
+          content: m.content,
+          thinking: m.thinking,
+          sourceDocIds: Array.isArray(m.citations)
+            ? m.citations.map((c: any) => String(c.docId || '')).filter(Boolean)
+            : [],
+          createdAt: m.createdAt,
+        }))
+    } else if (Array.isArray(messages)) {
+      for (const m of messages) {
+        if (m?.role === 'system') {
+          res.status(400).json({ success: false, message: '安全策略拦截：压缩接口禁止提交伪造 system 消息' })
+          return
+        }
+      }
+      compactMessages = messages as CompactableMessage[]
+    }
+
     const result = await compactConversation({
-      messages: Array.isArray(messages) ? (messages as CompactableMessage[]) : [],
-      previousSummary: typeof previousSummary === 'string' ? previousSummary : '',
+      messages: compactMessages,
+      previousSummary: trustedPrevSummary,
+      previousSourceDocIds: trustedPrevDocs,
       keepRecent: typeof keepRecent === 'number' ? keepRecent : undefined,
-      sessionId: typeof sessionId === 'string' ? sessionId : undefined,
-      ownerUserId: req.waiAuth!.effectiveUser.id,
+      sessionId: verifiedSessionId,
+      ownerUserId: user.id,
     })
     res.json({ success: true, ...result })
   }),
@@ -1442,8 +1551,9 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 })
 
 async function bootstrap() {
-  if (IS_USING_DEFAULT_SECRET) {
-    console.warn('[wAi Security] WAI_AUTH_SECRET 未配置，当前使用本地开发默认密钥；生产部署请务必在环境变量中设置强随机密钥。')
+  const sec = validateSecurityStartup()
+  for (const w of sec.warnings) {
+    console.warn(`[wAi Security (${sec.mode})] ${w}`)
   }
   await repo.init()
   await jobQueue.start()
@@ -1454,7 +1564,7 @@ async function bootstrap() {
   })
 
   const gracefulExit = async () => {
-    jobQueue.stop()
+    await jobQueue.stopAndDrain(4000)
     llamaManager.shutdownAll()
     server.close()
     await db.close()

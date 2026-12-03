@@ -1,19 +1,21 @@
 import crypto from 'node:crypto'
 import type { Express, NextFunction, Request, Response } from 'express'
 import multer from 'multer'
-import { cancelActiveRun, executeAgentTurn, resolveToolApprovalAndResume } from '../agent/runtime.js'
+import { cancelActiveRun, executeAgentTurn, getActiveRunOwner, resolveToolApprovalAndResume } from '../agent/runtime.js'
 import { saveAndParseAttachment } from '../attachments/attachmentService.js'
 import { requireSuperAdmin } from '../auth.js'
 import { db } from '../db.js'
 import { runRetrievalEvaluation, runRetrievalLoadBenchmark } from '../eval/retrievalEval.js'
 import { fetchAvailableRemoteModels, probeModelCapabilities } from '../llm/unifiedProvider.js'
-import { connectAndDiscoverMcpTools } from '../mcp/mcpManager.js'
+import { connectAndDiscoverMcpTools, validateStdioCommand } from '../mcp/mcpManager.js'
 import { evaluateAclAccess } from '../ragEngine.js'
 import { circuitBreakers, concurrencyGovernor } from '../resilience.js'
-import { encryptSecret } from '../security/crypto.js'
+import { createRateLimiter, encryptSecret } from '../security/crypto.js'
+import { securityPolicy } from '../security/policyEngine.js'
 import { createSkillId, parseSkillMarkdown } from '../skills/skillLoader.js'
 import { repo } from '../store.js'
-import type { AgentConfigRecord, ExecutionMode, McpServerRecord, ModelConfigRecord, SkillRecord } from '../types.js'
+import { tokenManager } from '../tokenizer.js'
+import type { AgentConfigRecord, ClearanceLevel, ExecutionMode, McpServerRecord, ModelConfigRecord, SkillRecord } from '../types.js'
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -78,10 +80,22 @@ export function registerAgentRoutes(app: Express) {
         ? b.source
         : 'OpenAI 兼容'
       const endpoint = String(b.endpoint || '').trim()
-      const isExternal =
-        typeof b.isExternal === 'boolean'
-          ? b.isExternal
-          : source === 'OpenAI 兼容' && !/^https?:\/\/(127\.0\.0\.1|localhost|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(endpoint)
+      // Server-Authoritative Data Egress Gateway classification (regular users CANNOT spoof isExternal=false!)
+      const isSuperAdmin = req.waiAuth!.realUser.role === 'super_admin' && !req.waiAuth!.isImpersonating
+      let isExternal = true
+      if (endpoint) {
+        const dest = await securityPolicy.validateEndpointDestination(endpoint, {
+          isSuperAdmin,
+          requestedExternal: typeof b.isExternal === 'boolean' ? b.isExternal : undefined,
+        })
+        if (!dest.allowed) {
+          res.status(403).json({ success: false, message: dest.reason || '模型接口地址被安全出境策略拦截' })
+          return
+        }
+        isExternal = dest.isExternal
+      } else {
+        isExternal = source === 'OpenAI 兼容'
+      }
 
       const now = new Date().toISOString()
       const record: ModelConfigRecord = {
@@ -461,6 +475,28 @@ export function registerAgentRoutes(app: Express) {
       }
       const envObj = b.env && typeof b.env === 'object' ? (b.env as Record<string, string>) : {}
       const envKeys = Object.keys(envObj)
+      const endpointStr = transport === 'streamable_http' ? String(b.endpoint || '').trim() : undefined
+      if (transport === 'streamable_http') {
+        if (!endpointStr) {
+          res.status(400).json({ success: false, message: 'Streamable HTTP MCP 必须提供 Endpoint URL' })
+          return
+        }
+        const dest = await securityPolicy.validateEndpointDestination(endpointStr, {
+          isSuperAdmin: auth.realUser.role === 'super_admin' && !auth.isImpersonating,
+        })
+        if (!dest.allowed) {
+          res.status(403).json({ success: false, message: dest.reason || 'MCP Endpoint 被安全出境策略拦截' })
+          return
+        }
+      } else {
+        try {
+          validateStdioCommand(String(b.command || ''))
+        } catch (err: any) {
+          res.status(400).json({ success: false, message: String(err?.message || err) })
+          return
+        }
+      }
+
       const now = new Date().toISOString()
       const server: McpServerRecord = {
         id: `mcp-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
@@ -468,10 +504,11 @@ export function registerAgentRoutes(app: Express) {
         transport,
         command: transport === 'stdio' ? String(b.command || '').trim() : undefined,
         args: transport === 'stdio' && Array.isArray(b.args) ? b.args.map(String) : [],
-        endpoint: transport === 'streamable_http' ? String(b.endpoint || '').trim() : undefined,
+        endpoint: endpointStr,
         envEnc: envKeys.length ? encryptSecret(JSON.stringify(envObj)) : '',
         envKeys,
         authEnc: b.authToken ? encryptSecret(String(b.authToken).trim()) : '',
+        allowedDeptIds: Array.isArray(b.allowedDeptIds) ? b.allowedDeptIds.map(String) : [],
         status: 'offline',
         enabled: true,
         createdBy: auth.effectiveUser.username,
@@ -679,12 +716,41 @@ export function registerAgentRoutes(app: Express) {
         id: `pin-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
         sessionId: session.id,
         ownerUserId: user.id,
+        factType: (['constraint', 'decision', 'reference', 'user_note'].includes(req.body?.factType)
+          ? req.body.factType
+          : 'user_note') as any,
         content,
+        source: String(req.body?.source || '').trim(),
         sourceDocIds: Array.isArray(req.body?.sourceDocIds) ? req.body.sourceDocIds.map(String) : [],
+        securityLevel: ([1, 2, 3, 4].includes(Number(req.body?.securityLevel))
+          ? Math.min(Number(req.body.securityLevel), user.clearanceLevel)
+          : 1) as ClearanceLevel,
+        verificationStatus: (['user_confirmed', 'doc_verified', 'unverified'].includes(req.body?.verificationStatus)
+          ? req.body.verificationStatus
+          : 'user_confirmed') as any,
         createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
       }
       await repo.insertPinnedFact(fact)
       res.status(201).json({ success: true, fact })
+    }),
+  )
+
+  app.put(
+    '/api/wai/sessions/:id/pinned-facts/:factId',
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      const session = await repo.findSessionForUser(String(req.params.id), user.id)
+      if (!session) {
+        res.status(404).json({ success: false, message: '会话不存在' })
+        return
+      }
+      await repo.updatePinnedFact(String(req.params.factId), user.id, {
+        content: typeof req.body?.content === 'string' ? req.body.content.trim() : undefined,
+        factType: req.body?.factType,
+        verificationStatus: req.body?.verificationStatus,
+      })
+      res.json({ success: true })
     }),
   )
 
@@ -706,13 +772,22 @@ export function registerAgentRoutes(app: Express) {
         res.status(400).json({ success: false, message: '请选择要上传的附件文件' })
         return
       }
-      // Decode UTF-8 filenames safely from multipart latin1 header
+      let verifiedSessionId: string | undefined
+      if (req.body?.sessionId) {
+        const sess = await repo.findSessionForUser(String(req.body.sessionId), user.id)
+        if (!sess) {
+          res.status(404).json({ success: false, message: '指定会话不存在或无权上传' })
+          return
+        }
+        verifiedSessionId = sess.id
+      }
       const originalName = Buffer.from(file.originalname, 'latin1').toString('utf8')
       const record = await saveAndParseAttachment({
         user,
-        sessionId: req.body?.sessionId ? String(req.body.sessionId) : undefined,
+        sessionId: verifiedSessionId,
         filename: originalName,
         mimeType: file.mimetype,
+        securityLevel: req.body?.securityLevel ? (Number(req.body.securityLevel) as ClearanceLevel) : undefined,
         buffer: file.buffer,
       })
       res.status(201).json({
@@ -723,6 +798,7 @@ export function registerAgentRoutes(app: Express) {
           mimeType: record.mimeType,
           sizeBytes: record.sizeBytes,
           tokenCount: record.tokenCount,
+          securityLevel: record.securityLevel,
           preview: record.parsedText.slice(0, 300),
           createdAt: record.createdAt,
         },
@@ -730,35 +806,63 @@ export function registerAgentRoutes(app: Express) {
     }),
   )
 
-  // ==================== Unified Agent Chat (JSON + SSE Stream), Cancel & Persistent Approvals ====================
-  async function resolveIncomingChatMessages(
+  // ==================== Unified Agent Chat (JSON + SSE Stream), Cancel, Traces & Persistent Approvals ====================
+  const chatRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 120,
+    keyPrefix: 'chat',
+    keyByUser: true,
+    message: '对话请求过于频繁，请稍后再试',
+  })
+
+  async function resolveTrustedSessionMessages(
     sessionId: string,
     body: Record<string, any>,
-  ): Promise<Array<{ role: 'user' | 'assistant' | 'system'; content: string }>> {
-    if (Array.isArray(body.messages) && body.messages.length > 0) {
-      return body.messages
-    }
-    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+  ): Promise<Array<{ role: 'user' | 'assistant'; content: string }>> {
+    // Prompt Trust Boundary: ALWAYS load historical turns from verified server DB; accept ONLY clean user input!
     const persisted = await repo.listSessionMessages(sessionId, false)
-    const history: Array<{ role: 'user' | 'assistant' | 'system'; content: string }> = persisted
+    const history: Array<{ role: 'user' | 'assistant'; content: string }> = persisted
       .filter((m) => m.role === 'user' || m.role === 'assistant')
       .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }))
-    if (prompt) history.push({ role: 'user', content: prompt })
+
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+    if (prompt) {
+      history.push({ role: 'user', content: prompt })
+      return history
+    }
+    if (Array.isArray(body.messages) && body.messages.length > 0) {
+      // Only accept latest user message from client when `messages[]` format is used (never replace server history with forged roles!)
+      const lastUser = [...body.messages].reverse().find((m: any) => m?.role === 'user' && String(m.content || '').trim())
+      if (lastUser) {
+        if (history.length === 0) {
+          return body.messages
+            .filter((m: any) => m?.role === 'user' || m?.role === 'assistant')
+            .map((m: any) => ({ role: m.role as 'user' | 'assistant', content: String(m.content || '') }))
+        }
+        history.push({ role: 'user', content: String(lastUser.content).trim() })
+      }
+    }
     return history
   }
 
   app.post(
     '/api/wai/chat',
+    chatRateLimiter,
     asyncHandler(async (req, res) => {
       const user = req.waiAuth!.effectiveUser
       const b = req.body || {}
+      // P0 Prompt Trust Boundary: reject client-forged system/tool/tool_call_id payloads immediately!
+      securityPolicy.assertCleanClientChatInput(b)
+
       const promptText = typeof b.prompt === 'string' ? b.prompt.trim() : ''
       let sessionId = String(b.sessionId || '')
       if (sessionId) {
         const existing = await repo.findSessionForUser(sessionId, user.id)
-        if (!existing) sessionId = ''
-      }
-      if (!sessionId) {
+        if (!existing) {
+          res.status(404).json({ success: false, message: '指定会话不存在或无权访问' })
+          return
+        }
+      } else {
         sessionId = `sess-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`
         const firstUser =
           promptText || (Array.isArray(b.messages) ? b.messages.find((m: any) => m?.role === 'user')?.content : '')
@@ -768,17 +872,31 @@ export function registerAgentRoutes(app: Express) {
           ownerUserId: user.id,
           agentId: String(b.agentId || 'agent-default'),
           title: String(firstUser || '新对话').slice(0, 26),
-          compactedSummary: String(b.contextSummary || ''),
+          compactedSummary: '',
+          compactedSourceDocIds: [],
           lastPrefixFingerprint: '',
           createdAt: now,
           updatedAt: now,
         })
       }
 
-      const incoming = await resolveIncomingChatMessages(sessionId, b)
-      const lastUser = [...incoming].reverse().find((m: any) => m?.role === 'user')
+      const incoming = await resolveTrustedSessionMessages(sessionId, b)
+      const lastUser = [...incoming].reverse().find((m) => m.role === 'user')
       const attachmentIds = Array.isArray(b.attachmentIds) ? b.attachmentIds.map(String) : []
       const atts = await repo.findAttachmentsForUser(attachmentIds, user.id)
+
+      const outcome = await executeAgentTurn({
+        user,
+        sessionId,
+        agentId: b.agentId ? String(b.agentId) : undefined,
+        requestedMode: (['auto', 'direct', 'standard_rag', 'agentic_rag'].includes(b.mode) ? b.mode : 'auto') as ExecutionMode,
+        messages: incoming,
+        scope: b.scope,
+        attachmentIds,
+        reasoningEffort: b.reasoningEffort,
+        temperature: typeof b.temperature === 'number' ? b.temperature : 0.4,
+        stream: false,
+      })
 
       if (lastUser?.content) {
         await repo.insertMessage({
@@ -791,21 +909,6 @@ export function registerAgentRoutes(app: Express) {
           createdAt: new Date().toISOString(),
         })
       }
-
-      const outcome = await executeAgentTurn({
-        user,
-        sessionId,
-        agentId: b.agentId ? String(b.agentId) : undefined,
-        overrideModelId: b.overrideModelId ? String(b.overrideModelId) : undefined,
-        requestedMode: (['auto', 'direct', 'standard_rag', 'agentic_rag'].includes(b.mode) ? b.mode : 'auto') as ExecutionMode,
-        messages: incoming,
-        scope: b.scope,
-        attachmentIds,
-        reasoningEffort: b.reasoningEffort,
-        contextSummary: b.contextSummary,
-        temperature: typeof b.temperature === 'number' ? b.temperature : 0.4,
-        stream: false,
-      })
 
       await repo.insertMessage({
         id: `msg-a-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
@@ -824,6 +927,7 @@ export function registerAgentRoutes(app: Express) {
           cacheHitRate: outcome.cacheHitRate,
           cacheSource: outcome.cacheSource,
           degradedReason: outcome.degradedReason,
+          goalVerification: outcome.goalVerification,
           pendingApproval: outcome.pendingApproval,
         },
         archived: false,
@@ -845,24 +949,21 @@ export function registerAgentRoutes(app: Express) {
 
   app.post(
     '/api/wai/chat/stream',
+    chatRateLimiter,
     asyncHandler(async (req, res) => {
       const user = req.waiAuth!.effectiveUser
       const b = req.body || {}
+      securityPolicy.assertCleanClientChatInput(b)
+
       const promptText = typeof b.prompt === 'string' ? b.prompt.trim() : ''
-
-      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
-      res.setHeader('Cache-Control', 'no-cache, no-transform')
-      res.setHeader('Connection', 'keep-alive')
-      const sendEvent = (event: string, data: unknown) => {
-        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-      }
-
       let sessionId = String(b.sessionId || '')
       if (sessionId) {
         const existing = await repo.findSessionForUser(sessionId, user.id)
-        if (!existing) sessionId = ''
-      }
-      if (!sessionId) {
+        if (!existing) {
+          res.status(404).json({ success: false, message: '指定会话不存在或无权访问' })
+          return
+        }
+      } else {
         sessionId = `sess-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`
         const firstUser =
           promptText || (Array.isArray(b.messages) ? b.messages.find((m: any) => m?.role === 'user')?.content : '')
@@ -872,15 +973,25 @@ export function registerAgentRoutes(app: Express) {
           ownerUserId: user.id,
           agentId: String(b.agentId || 'agent-default'),
           title: String(firstUser || '新对话').slice(0, 26),
-          compactedSummary: String(b.contextSummary || ''),
+          compactedSummary: '',
+          compactedSourceDocIds: [],
           lastPrefixFingerprint: '',
           createdAt: now,
           updatedAt: now,
         })
       }
 
-      const incoming = await resolveIncomingChatMessages(sessionId, b)
-      const lastUser = [...incoming].reverse().find((m: any) => m?.role === 'user')
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+      res.setHeader('Cache-Control', 'no-cache, no-transform')
+      res.setHeader('Connection', 'keep-alive')
+      const sendEvent = (event: string, data: unknown) => {
+        if (!res.writableEnded) {
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+        }
+      }
+
+      const incoming = await resolveTrustedSessionMessages(sessionId, b)
+      const lastUser = [...incoming].reverse().find((m) => m.role === 'user')
       const attachmentIds = Array.isArray(b.attachmentIds) ? b.attachmentIds.map(String) : []
       const atts = await repo.findAttachmentsForUser(attachmentIds, user.id)
 
@@ -901,16 +1012,15 @@ export function registerAgentRoutes(app: Express) {
           user,
           sessionId,
           agentId: b.agentId ? String(b.agentId) : undefined,
-          overrideModelId: b.overrideModelId ? String(b.overrideModelId) : undefined,
           requestedMode: (['auto', 'direct', 'standard_rag', 'agentic_rag'].includes(b.mode) ? b.mode : 'auto') as ExecutionMode,
           messages: incoming,
           scope: b.scope,
           attachmentIds,
           reasoningEffort: b.reasoningEffort,
-          contextSummary: b.contextSummary,
           temperature: typeof b.temperature === 'number' ? b.temperature : 0.4,
           stream: true,
           callbacks: {
+            onRunStarted: (info) => sendEvent('run', info),
             onStep: (step) => sendEvent('step', step),
             onToken: (delta) => sendEvent('token', { delta }),
             onThinking: (delta) => sendEvent('thinking', { delta }),
@@ -935,6 +1045,7 @@ export function registerAgentRoutes(app: Express) {
             cacheHitRate: outcome.cacheHitRate,
             cacheSource: outcome.cacheSource,
             degradedReason: outcome.degradedReason,
+            goalVerification: outcome.goalVerification,
             pendingApproval: outcome.pendingApproval,
           },
           archived: false,
@@ -943,17 +1054,66 @@ export function registerAgentRoutes(app: Express) {
 
         sendEvent('done', { answer: outcome.reply, ...outcome })
       } catch (err: any) {
-        sendEvent('error', { message: String(err?.message || err) })
+        sendEvent('error', { message: String(err?.message || err), status: err?.status || 500 })
       } finally {
         res.end()
       }
     }),
   )
 
-  app.post('/api/wai/runs/:id/cancel', (req, res) => {
-    const cancelled = cancelActiveRun(String(req.params.id))
-    res.json({ success: true, cancelled })
-  })
+  // Resource-level authorized Run cancellation!
+  app.post(
+    '/api/wai/runs/:id/cancel',
+    asyncHandler(async (req, res) => {
+      const runId = String(req.params.id)
+      const auth = req.waiAuth!
+      const runRecord = await repo.findAgentRunById(runId)
+      const activeOwner = getActiveRunOwner(runId)
+
+      if (!runRecord && !activeOwner) {
+        res.status(404).json({ success: false, message: '运行任务不存在或已结束' })
+        return
+      }
+      if (runRecord && !securityPolicy.canCancelRun(auth, runRecord)) {
+        res.status(403).json({ success: false, message: '无权取消其他用户的执行任务' })
+        return
+      }
+      if (!runRecord && activeOwner && !securityPolicy.canManageOwnedResource(auth, activeOwner)) {
+        res.status(403).json({ success: false, message: '无权取消其他用户的执行任务' })
+        return
+      }
+
+      const result = cancelActiveRun(runId)
+      await securityPolicy.audit(auth, 'run.cancel', runId, `cancelled=${result.cancelled}`)
+      res.json({
+        success: true,
+        cancelled: result.cancelled,
+        note: result.cancelled
+          ? '已向服务端执行引擎发送中止信号；对于已发出的外部不可逆工具调用，请以实际外部回执为准。'
+          : '任务当前未处于运行状态。',
+      })
+    }),
+  )
+
+  // Structured Execution Trace & Spans API (Resource-level authorized!)
+  app.get(
+    '/api/wai/runs/:id/trace',
+    asyncHandler(async (req, res) => {
+      const runId = String(req.params.id)
+      const auth = req.waiAuth!
+      const run = await repo.findAgentRunById(runId)
+      if (!run) {
+        res.status(404).json({ success: false, message: '执行记录不存在' })
+        return
+      }
+      if (!securityPolicy.canCancelRun(auth, run)) {
+        res.status(403).json({ success: false, message: '无权查看其他用户的执行追踪' })
+        return
+      }
+      const spans = await repo.listExecutionSpans(runId)
+      res.json({ run, spans })
+    }),
+  )
 
   app.get(
     '/api/wai/approvals',
@@ -968,12 +1128,15 @@ export function registerAgentRoutes(app: Express) {
   app.post(
     '/api/wai/approvals/:id/resolve',
     asyncHandler(async (req, res) => {
-      const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected'
+      const rawDecision = String(req.body?.decision || 'rejected')
+      const decision: 'approved' | 'rejected' | 'revoked' =
+        rawDecision === 'approved' ? 'approved' : rawDecision === 'revoked' ? 'revoked' : 'rejected'
       try {
         const outcome = await resolveToolApprovalAndResume({
           approvalId: String(req.params.id),
           decision,
           user: req.waiAuth!.effectiveUser,
+          actorRealUser: req.waiAuth!.realUser,
         })
         await repo.insertMessage({
           id: `msg-a-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
@@ -988,12 +1151,8 @@ export function registerAgentRoutes(app: Express) {
         })
         res.json({ success: true, answer: outcome.reply, ...outcome })
       } catch (err: any) {
-        const msg = String(err?.message || err)
-        if (msg.includes('不存在') || msg.includes('无权')) {
-          res.status(404).json({ success: false, message: msg })
-          return
-        }
-        throw err
+        const status = typeof err?.status === 'number' ? err.status : 500
+        res.status(status).json({ success: false, message: String(err?.message || err) })
       }
     }),
   )
@@ -1022,6 +1181,7 @@ export function registerAgentRoutes(app: Express) {
           hasPgVector: db.hasPgVector,
           hasSqliteFts5: db.hasSqliteFts5,
         },
+        tokenScales: tokenManager.snapshots(),
         breakers: circuitBreakers.snapshots(),
         governors,
         concurrency: governors,

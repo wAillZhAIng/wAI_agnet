@@ -11,6 +11,7 @@ import type {
   Department,
   DeptInviteLink,
   DocumentAcl,
+  ExecutionTraceSpan,
   KnowledgeChunkRecord,
   KnowledgeDocRecord,
   LlamaInstanceConfig,
@@ -347,15 +348,23 @@ class Repository {
       }
     }
 
-    // Seed super_admin if empty
+    // Seed super_admin if empty (in production require WAI_INITIAL_ADMIN_PASSWORD or one-time bootstrap!)
     const userCount = await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM wai_users`)
     if (!userCount || Number(userCount.c) === 0) {
-      await db.run(
-        `INSERT INTO wai_users (id, username, display_name, password_hash, role, clearance_level, primary_dept_id, extra_dept_ids_json, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
-        ['u-admin', 'admin', '系统管理员', hashInitialPassword('admin123'), 'super_admin', 4, 'dept-rd', '[]', now],
-      )
-      await this.addAudit('u-admin', '系统管理员', 'system.init', db.label, '初始化数据库与超级管理员账号')
+      const envPass = (process.env.WAI_INITIAL_ADMIN_PASSWORD || '').trim()
+      if (process.env.NODE_ENV === 'production' && (!envPass || envPass === 'admin123' || envPass.length < 10)) {
+        console.warn(
+          '[wAi Security] 生产环境未配置强口令 WAI_INITIAL_ADMIN_PASSWORD（>=10字符），已跳过默认弱密码初始化，请通过 POST /api/wai/auth/bootstrap 完成一次性管理员初始化。',
+        )
+      } else {
+        const initPass = envPass || 'admin123'
+        await db.run(
+          `INSERT INTO wai_users (id, username, display_name, password_hash, role, clearance_level, primary_dept_id, extra_dept_ids_json, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+          ['u-admin', 'admin', '系统管理员', hashInitialPassword(initPass), 'super_admin', 4, 'dept-rd', '[]', now],
+        )
+        await this.addAudit('u-admin', '系统管理员', 'system.init', db.label, '初始化数据库与超级管理员账号')
+      }
     }
 
     // Seed unified wai_models table if empty
@@ -702,6 +711,7 @@ class Repository {
       triggerHints: JSON.parse(r.trigger_hints_json || '[]'),
       markdownBody: r.markdown_body || '',
       requiredTools: JSON.parse(r.required_tools_json || '[]'),
+      references: JSON.parse(r.references_json || '[]'),
       hasScripts: Boolean(r.has_scripts),
       scriptFiles: JSON.parse(r.script_files_json || '[]'),
       scriptApproved: Boolean(r.script_approved),
@@ -726,8 +736,8 @@ class Repository {
   async upsertSkill(s: SkillRecord) {
     const now = new Date().toISOString()
     await db.run(
-      `INSERT INTO wai_skills (id, name, version, description, trigger_hints_json, markdown_body, required_tools_json, has_scripts, script_files_json, script_approved, script_approved_by, enabled, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO wai_skills (id, name, version, description, trigger_hints_json, markdown_body, required_tools_json, references_json, has_scripts, script_files_json, script_approved, script_approved_by, enabled, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET
          name = excluded.name,
          version = excluded.version,
@@ -735,6 +745,7 @@ class Repository {
          trigger_hints_json = excluded.trigger_hints_json,
          markdown_body = excluded.markdown_body,
          required_tools_json = excluded.required_tools_json,
+         references_json = excluded.references_json,
          has_scripts = excluded.has_scripts,
          script_files_json = excluded.script_files_json,
          script_approved = excluded.script_approved,
@@ -749,6 +760,7 @@ class Repository {
         JSON.stringify(s.triggerHints || []),
         s.markdownBody || '',
         JSON.stringify(s.requiredTools || []),
+        JSON.stringify(s.references || []),
         s.hasScripts ? 1 : 0,
         JSON.stringify(s.scriptFiles || []),
         s.scriptApproved ? 1 : 0,
@@ -779,6 +791,7 @@ class Repository {
       envKeys: JSON.parse(r.env_keys_json || '[]'),
       authEnc: r.auth_enc || '',
       authMasked: maskSecret(authPlain),
+      allowedDeptIds: JSON.parse(r.allowed_dept_ids_json || '[]'),
       status: r.status || 'offline',
       lastError: r.last_error || undefined,
       lastConnectedAt: r.last_connected_at || undefined,
@@ -816,8 +829,8 @@ class Repository {
   async upsertMcpServer(s: McpServerRecord) {
     const now = new Date().toISOString()
     await db.run(
-      `INSERT INTO wai_mcp_servers (id, name, transport, command, args_json, endpoint, env_enc, env_keys_json, auth_enc, status, last_error, last_connected_at, enabled, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO wai_mcp_servers (id, name, transport, command, args_json, endpoint, env_enc, env_keys_json, auth_enc, allowed_dept_ids_json, status, last_error, last_connected_at, enabled, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET
          name = excluded.name,
          transport = excluded.transport,
@@ -827,6 +840,7 @@ class Repository {
          env_enc = excluded.env_enc,
          env_keys_json = excluded.env_keys_json,
          auth_enc = excluded.auth_enc,
+         allowed_dept_ids_json = excluded.allowed_dept_ids_json,
          status = excluded.status,
          last_error = excluded.last_error,
          last_connected_at = excluded.last_connected_at,
@@ -842,6 +856,7 @@ class Repository {
         s.envEnc || '',
         JSON.stringify(s.envKeys || []),
         s.authEnc || '',
+        JSON.stringify(s.allowedDeptIds || []),
         s.status,
         s.lastError || null,
         s.lastConnectedAt || null,
@@ -929,6 +944,7 @@ class Repository {
       agentId: r.agent_id || 'agent-default',
       title: r.title,
       compactedSummary: r.compacted_summary || '',
+      compactedSourceDocIds: JSON.parse(r.compacted_source_doc_ids_json || '[]'),
       lastPrefixFingerprint: r.last_prefix_fingerprint || '',
       createdAt: r.created_at,
       updatedAt: r.updated_at,
@@ -944,6 +960,7 @@ class Repository {
       agentId: r.agent_id || 'agent-default',
       title: r.title,
       compactedSummary: r.compacted_summary || '',
+      compactedSourceDocIds: JSON.parse(r.compacted_source_doc_ids_json || '[]'),
       lastPrefixFingerprint: r.last_prefix_fingerprint || '',
       createdAt: r.created_at,
       updatedAt: r.updated_at,
@@ -953,15 +970,26 @@ class Repository {
   async upsertSession(s: SessionRecord) {
     const now = new Date().toISOString()
     await db.run(
-      `INSERT INTO wai_sessions (id, owner_user_id, agent_id, title, compacted_summary, last_prefix_fingerprint, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO wai_sessions (id, owner_user_id, agent_id, title, compacted_summary, compacted_source_doc_ids_json, last_prefix_fingerprint, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET
          agent_id = excluded.agent_id,
          title = excluded.title,
          compacted_summary = excluded.compacted_summary,
+         compacted_source_doc_ids_json = excluded.compacted_source_doc_ids_json,
          last_prefix_fingerprint = excluded.last_prefix_fingerprint,
          updated_at = excluded.updated_at`,
-      [s.id, s.ownerUserId, s.agentId || 'agent-default', s.title, s.compactedSummary || '', s.lastPrefixFingerprint || '', s.createdAt || now, now],
+      [
+        s.id,
+        s.ownerUserId,
+        s.agentId || 'agent-default',
+        s.title,
+        s.compactedSummary || '',
+        JSON.stringify(s.compactedSourceDocIds || []),
+        s.lastPrefixFingerprint || '',
+        s.createdAt || now,
+        now,
+      ],
     )
   }
 
@@ -1067,18 +1095,46 @@ class Repository {
       id: r.id,
       sessionId: r.session_id,
       ownerUserId: r.owner_user_id,
+      factType: r.fact_type || 'user_note',
       content: r.content,
+      source: r.source || '',
       sourceDocIds: JSON.parse(r.source_doc_ids_json || '[]'),
+      securityLevel: Number(r.security_level || 1) as any,
+      verificationStatus: r.verification_status || 'user_confirmed',
       createdAt: r.created_at,
+      updatedAt: r.updated_at || r.created_at,
     }))
   }
 
   async insertPinnedFact(f: PinnedFactRecord) {
+    const now = f.updatedAt || f.createdAt || new Date().toISOString()
     await db.run(
-      `INSERT INTO wai_pinned_facts (id, session_id, owner_user_id, content, source_doc_ids_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [f.id, f.sessionId, f.ownerUserId, f.content, JSON.stringify(f.sourceDocIds || []), f.createdAt],
+      `INSERT INTO wai_pinned_facts (id, session_id, owner_user_id, fact_type, content, source, source_doc_ids_json, security_level, verification_status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        f.id,
+        f.sessionId,
+        f.ownerUserId,
+        f.factType || 'user_note',
+        f.content,
+        f.source || '',
+        JSON.stringify(f.sourceDocIds || []),
+        f.securityLevel || 1,
+        f.verificationStatus || 'user_confirmed',
+        f.createdAt || now,
+        now,
+      ],
     )
+  }
+
+  async updatePinnedFact(id: string, ownerUserId: string, patch: { content?: string; factType?: PinnedFactRecord['factType']; verificationStatus?: PinnedFactRecord['verificationStatus'] }) {
+    const now = new Date().toISOString()
+    if (patch.content !== undefined) {
+      await db.run(
+        `UPDATE wai_pinned_facts SET content = ?, fact_type = COALESCE(?, fact_type), verification_status = COALESCE(?, verification_status), updated_at = ? WHERE id = ? AND owner_user_id = ?`,
+        [patch.content, patch.factType || null, patch.verificationStatus || null, now, id, ownerUserId],
+      )
+    }
   }
 
   async deletePinnedFact(id: string, ownerUserId: string) {
@@ -1132,12 +1188,12 @@ class Repository {
     return out
   }
 
-  // ---- Agent Runs & Human Tool Approvals ----
+  // ---- Agent Runs, Execution Traces & Atomic Human Tool Approvals ----
   async upsertAgentRun(run: AgentRunRecord) {
     const now = new Date().toISOString()
     await db.run(
-      `INSERT INTO wai_agent_runs (id, session_id, owner_user_id, agent_id, primary_model_id, mode, status, turns, tool_calls, ttft_ms, total_ms, prompt_tokens, cached_tokens, cache_hit_rate, cache_source, degraded_reason, error, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO wai_agent_runs (id, session_id, owner_user_id, agent_id, primary_model_id, mode, status, turns, tool_calls, ttft_ms, total_ms, prompt_tokens, completion_tokens, cached_tokens, cache_hit_rate, cache_source, degraded_reason, goal_verification_json, error, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET
          status = excluded.status,
          turns = excluded.turns,
@@ -1145,10 +1201,12 @@ class Repository {
          ttft_ms = excluded.ttft_ms,
          total_ms = excluded.total_ms,
          prompt_tokens = excluded.prompt_tokens,
+         completion_tokens = excluded.completion_tokens,
          cached_tokens = excluded.cached_tokens,
          cache_hit_rate = excluded.cache_hit_rate,
          cache_source = excluded.cache_source,
          degraded_reason = excluded.degraded_reason,
+         goal_verification_json = excluded.goal_verification_json,
          error = excluded.error,
          updated_at = excluded.updated_at`,
       [
@@ -1164,15 +1222,88 @@ class Repository {
         run.ttftMs ?? null,
         run.totalMs ?? null,
         run.promptTokens ?? null,
+        run.completionTokens ?? null,
         run.cachedTokens ?? null,
         run.cacheHitRate ?? null,
         run.cacheSource ?? null,
         run.degradedReason ?? null,
+        run.goalVerification ? JSON.stringify(run.goalVerification) : null,
         run.error ?? null,
         run.createdAt || now,
         now,
       ],
     )
+  }
+
+  async findAgentRunById(id: string): Promise<AgentRunRecord | undefined> {
+    const r = await db.get(`SELECT * FROM wai_agent_runs WHERE id = ?`, [id])
+    if (!r) return undefined
+    return {
+      id: r.id,
+      sessionId: r.session_id,
+      ownerUserId: r.owner_user_id,
+      agentId: r.agent_id,
+      primaryModelId: r.primary_model_id,
+      mode: r.mode,
+      status: r.status,
+      turns: Number(r.turns || 0),
+      toolCalls: Number(r.tool_calls || 0),
+      ttftMs: r.ttft_ms ?? null,
+      totalMs: r.total_ms ?? undefined,
+      promptTokens: r.prompt_tokens ?? undefined,
+      completionTokens: r.completion_tokens ?? undefined,
+      cachedTokens: r.cached_tokens ?? undefined,
+      cacheHitRate: r.cache_hit_rate ?? null,
+      cacheSource: r.cache_source || undefined,
+      degradedReason: r.degraded_reason || undefined,
+      goalVerification: r.goal_verification_json ? JSON.parse(r.goal_verification_json) : undefined,
+      error: r.error || undefined,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }
+  }
+
+  async insertExecutionSpan(span: ExecutionTraceSpan) {
+    await db.run(
+      `INSERT INTO wai_execution_traces (span_id, parent_span_id, run_id, session_id, user_id, agent_id, kind, name, tool_call_id, status, started_at, ended_at, duration_ms, attributes_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        span.spanId,
+        span.parentSpanId || null,
+        span.runId,
+        span.sessionId,
+        span.userId,
+        span.agentId,
+        span.kind,
+        span.name,
+        span.toolCallId || null,
+        span.status,
+        span.startedAt,
+        span.endedAt,
+        Math.max(0, Math.round(span.durationMs || 0)),
+        JSON.stringify(sanitizeForLog(span.attributes || {})),
+      ],
+    )
+  }
+
+  async listExecutionSpans(runId: string): Promise<ExecutionTraceSpan[]> {
+    const rows = await db.query(`SELECT * FROM wai_execution_traces WHERE run_id = ? ORDER BY started_at ASC`, [runId])
+    return rows.map((r) => ({
+      spanId: r.span_id,
+      parentSpanId: r.parent_span_id || undefined,
+      runId: r.run_id,
+      sessionId: r.session_id,
+      userId: r.user_id,
+      agentId: r.agent_id,
+      kind: r.kind,
+      name: r.name,
+      toolCallId: r.tool_call_id || undefined,
+      status: r.status,
+      startedAt: r.started_at,
+      endedAt: r.ended_at,
+      durationMs: Number(r.duration_ms || 0),
+      attributes: JSON.parse(r.attributes_json || '{}'),
+    }))
   }
 
   async getTelemetrySummary() {
@@ -1214,8 +1345,8 @@ class Repository {
 
   async insertToolApproval(a: ToolApprovalRecord) {
     await db.run(
-      `INSERT INTO wai_tool_approvals (id, run_id, session_id, owner_user_id, agent_id, tool_id, tool_name, server_name, risk_level, sanitized_args_json, raw_args_enc, resume_state_json, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO wai_tool_approvals (id, run_id, session_id, owner_user_id, agent_id, tool_id, tool_name, server_name, risk_level, sanitized_args_json, raw_args_enc, resume_state_json, idempotency_key, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         a.id,
         a.runId,
@@ -1229,6 +1360,7 @@ class Repository {
         JSON.stringify(a.sanitizedArgs || {}),
         a.rawArgsEnc,
         a.resumeStateJson,
+        a.idempotencyKey || `${a.runId}:${a.toolId}:${a.id}`,
         a.status,
         a.createdAt,
       ],
@@ -1249,6 +1381,7 @@ class Repository {
       sanitizedArgs: JSON.parse(r.sanitized_args_json || '{}'),
       rawArgsEnc: r.raw_args_enc,
       resumeStateJson: r.resume_state_json,
+      idempotencyKey: r.idempotency_key || '',
       status: r.status,
       resolvedBy: r.resolved_by || undefined,
       resolvedAt: r.resolved_at || undefined,
@@ -1271,7 +1404,46 @@ class Repository {
     return row ? this.rowToApproval(row) : undefined
   }
 
-  async resolveApprovalStatus(id: string, status: 'approved' | 'rejected', resolvedBy: string) {
+  /**
+   * ATOMIC APPROVAL CLAIM: serializes concurrent approve/reject/revoke clicks inside a DB transaction.
+   * Guarantees at-most-once execution for any high-risk tool approval!
+   */
+  async claimApprovalAtomically(params: {
+    id: string
+    ownerUserId: string
+    isSuperAdmin: boolean
+    nextStatus: 'approved' | 'rejected' | 'revoked'
+    resolvedBy: string
+  }): Promise<{ outcome: 'claimed' | 'not_found' | 'already_resolved'; approval?: ToolApprovalRecord }> {
+    return db.transaction(async (tx) => {
+      await tx.advisoryLock(`approval:${params.id}`)
+      const row = params.isSuperAdmin
+        ? await tx.get(`SELECT * FROM wai_tool_approvals WHERE id = ?`, [params.id])
+        : await tx.get(`SELECT * FROM wai_tool_approvals WHERE id = ? AND owner_user_id = ?`, [
+            params.id,
+            params.ownerUserId,
+          ])
+      if (!row) return { outcome: 'not_found' }
+      const existing = this.rowToApproval(row)
+      if (existing.status !== 'waiting_approval') {
+        return { outcome: 'already_resolved', approval: existing }
+      }
+      const now = new Date().toISOString()
+      const upd = await tx.run(
+        `UPDATE wai_tool_approvals SET status = ?, resolved_by = ?, resolved_at = ? WHERE id = ? AND status = 'waiting_approval'`,
+        [params.nextStatus, params.resolvedBy, now, params.id],
+      )
+      if (upd.changes !== 1) {
+        return { outcome: 'already_resolved', approval: existing }
+      }
+      return {
+        outcome: 'claimed',
+        approval: { ...existing, status: params.nextStatus, resolvedBy: params.resolvedBy, resolvedAt: now },
+      }
+    })
+  }
+
+  async resolveApprovalStatus(id: string, status: 'approved' | 'rejected' | 'revoked', resolvedBy: string) {
     await db.run(
       `UPDATE wai_tool_approvals SET status = ?, resolved_by = ?, resolved_at = ? WHERE id = ? AND status = 'waiting_approval'`,
       [status, resolvedBy, new Date().toISOString(), id],
@@ -1462,6 +1634,10 @@ class Repository {
       acl: JSON.parse(r.acl_json),
       embedding: r.embedding_json ? JSON.parse(r.embedding_json) : undefined,
       embeddingModel: r.embedding_model || undefined,
+      embeddingProvider: r.embedding_provider || undefined,
+      embeddingDim: Number(r.embedding_dim || 0) || undefined,
+      embeddingNormalized: r.embedding_normalized !== undefined ? Boolean(r.embedding_normalized) : true,
+      embeddingCreatedAt: r.embedding_created_at || undefined,
     }
   }
 
@@ -1509,15 +1685,20 @@ class Repository {
 
   async replaceDocumentChunks(docId: string, docName: string, chunks: KnowledgeChunkRecord[]) {
     const pgVecDim = Math.max(64, Number(process.env.WAI_VECTOR_DIM) || 1024)
+    const parentDoc = await this.findDocument(docId)
+    const ownerDeptId = parentDoc?.ownerDeptId || ''
+    const now = new Date().toISOString()
+
     await db.transaction(async (tx) => {
       if (db.hasSqliteFts5) {
         await tx.run(`DELETE FROM wai_chunks_fts WHERE chunk_id IN (SELECT id FROM wai_chunks WHERE doc_id = ?)`, [docId])
       }
       await tx.run(`DELETE FROM wai_chunks WHERE doc_id = ?`, [docId])
       for (const c of chunks) {
+        const embDim = c.embeddingDim || (c.embedding ? c.embedding.length : 0)
         await tx.run(
-          `INSERT INTO wai_chunks (id, doc_id, kb_id, chunk_index, page, content, chunk_mode, acl_json, embedding_json, embedding_model)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO wai_chunks (id, doc_id, kb_id, chunk_index, page, content, chunk_mode, acl_json, embedding_json, embedding_model, embedding_provider, embedding_dim, embedding_normalized, embedding_created_at, security_level, visibility, owner_dept_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             c.id,
             c.docId,
@@ -1529,6 +1710,13 @@ class Repository {
             JSON.stringify(c.acl),
             c.embedding ? JSON.stringify(c.embedding) : null,
             c.embeddingModel || null,
+            c.embeddingProvider || (c.embeddingModel === 'local-hash-256d' ? 'local_hash_fallback' : 'embedding_api'),
+            embDim,
+            c.embeddingNormalized === false ? 0 : 1,
+            c.embeddingCreatedAt || now,
+            c.acl.securityLevel || 2,
+            c.acl.visibility || 'department',
+            ownerDeptId,
           ],
         )
         if (db.hasSqliteFts5) {
@@ -1558,8 +1746,131 @@ class Repository {
         now,
         docId,
       ])
-      await tx.run(`UPDATE wai_chunks SET chunk_mode = ?, acl_json = ? WHERE doc_id = ?`, [chunkMode, aclStr, docId])
+      await tx.run(
+        `UPDATE wai_chunks SET chunk_mode = ?, acl_json = ?, security_level = ?, visibility = ? WHERE doc_id = ?`,
+        [chunkMode, aclStr, acl.securityLevel || 2, acl.visibility || 'department', docId],
+      )
     })
+  }
+
+  /**
+   * SQL Pushdown Candidate Retrieval:
+   * Pushes document status, security_level ceiling, KB/folder/doc scope, and optional pre-ranked candidate IDs
+   * directly into SQL so large corpora (10k–100k+ chunks) NEVER load the entire chunk table into Node.js memory!
+   */
+  async queryAuthorizedCandidateChunks(params: {
+    maxSecurityLevel: number
+    kbIds?: string[]
+    allowSharedSpace?: boolean
+    folderPaths?: string[]
+    docIds?: string[]
+    candidateChunkIds?: string[]
+    userDepts?: string[]
+    userId?: string
+    isSuperAdmin?: boolean
+    limit?: number
+  }): Promise<Array<{ chunk: KnowledgeChunkRecord; doc: KnowledgeDocRecord }>> {
+    const where: string[] = [`d.status = 'ready'`, `c.security_level <= ?`]
+    const sqlParams: unknown[] = [params.maxSecurityLevel]
+
+    if (params.docIds && params.docIds.length > 0) {
+      where.push(`c.doc_id IN (${params.docIds.map(() => '?').join(',')})`)
+      sqlParams.push(...params.docIds)
+    }
+
+    // Push down KB vs shared space coarse filter
+    if (params.kbIds && params.kbIds.length > 0) {
+      const kbPlaceholders = params.kbIds.map(() => '?').join(',')
+      if (params.allowSharedSpace) {
+        where.push(`(c.kb_id IN (${kbPlaceholders}) OR c.visibility = 'shared')`)
+      } else {
+        where.push(`c.kb_id IN (${kbPlaceholders})`)
+      }
+      sqlParams.push(...params.kbIds)
+    } else if (!params.allowSharedSpace) {
+      // Strictly empty KB authorization and no shared space -> return empty immediately!
+      if (params.kbIds && params.kbIds.length === 0) return []
+    }
+
+    if (params.folderPaths && params.folderPaths.length > 0) {
+      const folderClauses: string[] = []
+      for (const fp of params.folderPaths) {
+        folderClauses.push(`(d.folder_path = ? OR d.folder_path LIKE ?)`)
+        sqlParams.push(fp, `${fp}/%`)
+      }
+      where.push(`(${folderClauses.join(' OR ')})`)
+    }
+
+    // Coarse SQL department/visibility pushdown for non-super-admins (exact ACL check still runs post-fetch!)
+    if (!params.isSuperAdmin && params.userId) {
+      const depts = params.userDepts || []
+      const deptClause = depts.length ? `d.owner_dept_id IN (${depts.map(() => '?').join(',')})` : '1=0'
+      where.push(`(c.visibility IN ('public', 'shared') OR d.owner_id = ? OR ${deptClause})`)
+      sqlParams.push(params.userId, ...depts)
+    }
+
+    if (params.candidateChunkIds && params.candidateChunkIds.length > 0) {
+      const uniqueIds = Array.from(new Set(params.candidateChunkIds)).slice(0, 300)
+      where.push(`c.id IN (${uniqueIds.map(() => '?').join(',')})`)
+      sqlParams.push(...uniqueIds)
+    }
+
+    const limit = Math.max(1, Math.min(500, params.limit ?? 200))
+    sqlParams.push(limit)
+
+    const sql = `
+      SELECT
+        c.id as c_id, c.doc_id as c_doc_id, c.kb_id as c_kb_id, c.chunk_index as c_chunk_index,
+        c.page as c_page, c.content as c_content, c.chunk_mode as c_chunk_mode, c.acl_json as c_acl_json,
+        c.embedding_json as c_embedding_json, c.embedding_model as c_embedding_model,
+        c.embedding_provider as c_embedding_provider, c.embedding_dim as c_embedding_dim,
+        c.embedding_normalized as c_embedding_normalized, c.embedding_created_at as c_embedding_created_at,
+        d.id as d_id, d.kb_id as d_kb_id, d.folder_path as d_folder_path, d.name as d_name,
+        d.origin as d_origin, d.platform as d_platform, d.parser as d_parser, d.chunk_mode as d_chunk_mode,
+        d.owner_id as d_owner_id, d.owner_name as d_owner_name, d.owner_dept_id as d_owner_dept_id,
+        d.status as d_status, d.chunk_count as d_chunk_count, d.acl_json as d_acl_json, d.updated_at as d_updated_at
+      FROM wai_chunks c
+      INNER JOIN wai_documents d ON d.id = c.doc_id
+      WHERE ${where.join(' AND ')}
+      ORDER BY d.updated_at DESC, c.chunk_index ASC
+      LIMIT ?
+    `
+    const rows = await db.query(sql, sqlParams)
+    return rows.map((r) => ({
+      chunk: {
+        id: r.c_id,
+        docId: r.c_doc_id,
+        kbId: r.c_kb_id,
+        chunkIndex: Number(r.c_chunk_index || 0),
+        page: r.c_page,
+        content: r.c_content,
+        chunkMode: r.c_chunk_mode,
+        acl: JSON.parse(r.c_acl_json),
+        embedding: r.c_embedding_json ? JSON.parse(r.c_embedding_json) : undefined,
+        embeddingModel: r.c_embedding_model || undefined,
+        embeddingProvider: r.c_embedding_provider || undefined,
+        embeddingDim: Number(r.c_embedding_dim || 0) || undefined,
+        embeddingNormalized: r.c_embedding_normalized !== undefined ? Boolean(r.c_embedding_normalized) : true,
+        embeddingCreatedAt: r.c_embedding_created_at || undefined,
+      },
+      doc: {
+        id: r.d_id,
+        kbId: r.d_kb_id,
+        folderPath: r.d_folder_path || '',
+        name: r.d_name,
+        origin: r.d_origin,
+        platform: r.d_platform,
+        parser: r.d_parser,
+        chunkMode: r.d_chunk_mode,
+        ownerId: r.d_owner_id,
+        ownerName: r.d_owner_name,
+        ownerDeptId: r.d_owner_dept_id,
+        status: r.d_status,
+        chunkCount: Number(r.d_chunk_count || 0),
+        acl: JSON.parse(r.d_acl_json),
+        updatedAt: r.d_updated_at,
+      },
+    }))
   }
 
   async listAllChunks(): Promise<KnowledgeChunkRecord[]> {
@@ -1639,37 +1950,42 @@ class Repository {
     chunkId: string
     candidateChars: number
     maxCumulativeChars: number
-  }): Promise<{ allowed: boolean; totalAfter: number; alreadyDisclosed: number }> {
+  }): Promise<{ allowed: boolean; totalAfter: number; alreadyDisclosed: number; failedClosed?: boolean }> {
     const day = this.dayBucket()
     const { userId, docId, chunkId, candidateChars, maxCumulativeChars } = params
 
-    return db.transaction(async (tx) => {
-      await tx.advisoryLock(`dlp:${userId}:${docId}:${day}`)
-      const existingRow = await tx.get<{ chars: number }>(
-        `SELECT chars FROM wai_dlp_usage WHERE user_id = ? AND doc_id = ? AND day_bucket = ? AND chunk_id = ?`,
-        [userId, docId, day, chunkId],
-      )
-      const totalRow = await tx.get<{ total: number }>(
-        `SELECT COALESCE(SUM(chars), 0) as total FROM wai_dlp_usage WHERE user_id = ? AND doc_id = ? AND day_bucket = ?`,
-        [userId, docId, day],
-      )
-      const alreadyDisclosed = Number(totalRow?.total || 0)
-      const prevChunkChars = Number(existingRow?.chars || 0)
-      const projected = alreadyDisclosed - prevChunkChars + candidateChars
+    try {
+      return await db.transaction(async (tx) => {
+        await tx.advisoryLock(`dlp:${userId}:${docId}:${day}`)
+        const existingRow = await tx.get<{ chars: number }>(
+          `SELECT chars FROM wai_dlp_usage WHERE user_id = ? AND doc_id = ? AND day_bucket = ? AND chunk_id = ?`,
+          [userId, docId, day, chunkId],
+        )
+        const totalRow = await tx.get<{ total: number }>(
+          `SELECT COALESCE(SUM(chars), 0) as total FROM wai_dlp_usage WHERE user_id = ? AND doc_id = ? AND day_bucket = ?`,
+          [userId, docId, day],
+        )
+        const alreadyDisclosed = Number(totalRow?.total || 0)
+        const prevChunkChars = Number(existingRow?.chars || 0)
+        const projected = alreadyDisclosed - prevChunkChars + candidateChars
 
-      if (alreadyDisclosed >= maxCumulativeChars || (prevChunkChars === 0 && projected > maxCumulativeChars)) {
-        return { allowed: false, totalAfter: alreadyDisclosed, alreadyDisclosed }
-      }
+        if (alreadyDisclosed >= maxCumulativeChars || (prevChunkChars === 0 && projected > maxCumulativeChars)) {
+          return { allowed: false, totalAfter: alreadyDisclosed, alreadyDisclosed }
+        }
 
-      const now = new Date().toISOString()
-      await tx.run(
-        `INSERT INTO wai_dlp_usage (user_id, doc_id, day_bucket, chunk_id, chars, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (user_id, doc_id, day_bucket, chunk_id) DO UPDATE SET chars = excluded.chars, updated_at = excluded.updated_at`,
-        [userId, docId, day, chunkId, candidateChars, now],
-      )
-      return { allowed: true, totalAfter: projected, alreadyDisclosed }
-    })
+        const now = new Date().toISOString()
+        await tx.run(
+          `INSERT INTO wai_dlp_usage (user_id, doc_id, day_bucket, chunk_id, chars, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (user_id, doc_id, day_bucket, chunk_id) DO UPDATE SET chars = excluded.chars, updated_at = excluded.updated_at`,
+          [userId, docId, day, chunkId, candidateChars, now],
+        )
+        return { allowed: true, totalAfter: projected, alreadyDisclosed }
+      })
+    } catch {
+      // FAIL-CLOSED: if DB transaction fails, NEVER release sensitive content!
+      return { allowed: false, totalAfter: maxCumulativeChars, alreadyDisclosed: maxCumulativeChars, failedClosed: true }
+    }
   }
 
   async resetDlpForDoc(docId: string) {

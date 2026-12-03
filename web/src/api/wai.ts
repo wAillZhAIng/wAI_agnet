@@ -673,6 +673,7 @@ export const waiApi = {
   async chatStream(
     payload: Record<string, unknown>,
     handlers: {
+      onRun?: (info: { runId: string; sessionId: string; mode: string }) => void
       onStep?: (step: any) => void
       onToken?: (delta: string) => void
       onThinking?: (delta: string) => void
@@ -711,7 +712,8 @@ export const waiApi = {
           if (!raw) continue
           try {
             const parsed = JSON.parse(raw)
-            if (currentEvent === 'step') handlers.onStep?.(parsed)
+            if (currentEvent === 'run') handlers.onRun?.(parsed)
+            else if (currentEvent === 'step') handlers.onStep?.(parsed)
             else if (currentEvent === 'token') handlers.onToken?.(parsed.delta || '')
             else if (currentEvent === 'thinking') handlers.onThinking?.(parsed.delta || '')
             else if (currentEvent === 'approval') handlers.onApproval?.(parsed)

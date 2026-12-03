@@ -344,6 +344,24 @@ const SCHEMA_STATEMENTS = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_wai_approvals_owner ON wai_tool_approvals (owner_user_id, status, created_at)`,
+  `CREATE TABLE IF NOT EXISTS wai_execution_traces (
+    span_id TEXT PRIMARY KEY,
+    parent_span_id TEXT,
+    run_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    tool_call_id TEXT,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    attributes_json TEXT NOT NULL DEFAULT '{}'
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_traces_run ON wai_execution_traces (run_id, started_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_traces_user ON wai_execution_traces (user_id, started_at)`,
 ]
 
 const SAFE_ALTER_MIGRATIONS = [
@@ -352,8 +370,35 @@ const SAFE_ALTER_MIGRATIONS = [
   `ALTER TABLE wai_jobs ADD COLUMN owner_dept_id TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE wai_jobs ADD COLUMN worker_id TEXT`,
   `ALTER TABLE wai_jobs ADD COLUMN lease_expires_at TEXT`,
+  `ALTER TABLE wai_jobs ADD COLUMN lease_version INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE wai_jobs ADD COLUMN next_run_at TEXT`,
   `ALTER TABLE wai_jobs ADD COLUMN content_sha256 TEXT`,
+  `ALTER TABLE wai_sessions ADD COLUMN compacted_source_doc_ids_json TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE wai_pinned_facts ADD COLUMN fact_type TEXT NOT NULL DEFAULT 'user_note'`,
+  `ALTER TABLE wai_pinned_facts ADD COLUMN source TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE wai_pinned_facts ADD COLUMN security_level INTEGER NOT NULL DEFAULT 1`,
+  `ALTER TABLE wai_pinned_facts ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'user_confirmed'`,
+  `ALTER TABLE wai_pinned_facts ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE wai_skills ADD COLUMN references_json TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE wai_mcp_servers ADD COLUMN allowed_dept_ids_json TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE wai_tool_approvals ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE wai_chunks ADD COLUMN embedding_provider TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE wai_chunks ADD COLUMN embedding_dim INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE wai_chunks ADD COLUMN embedding_normalized INTEGER NOT NULL DEFAULT 1`,
+  `ALTER TABLE wai_chunks ADD COLUMN embedding_created_at TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE wai_chunks ADD COLUMN security_level INTEGER NOT NULL DEFAULT 2`,
+  `ALTER TABLE wai_chunks ADD COLUMN visibility TEXT NOT NULL DEFAULT 'department'`,
+  `ALTER TABLE wai_chunks ADD COLUMN owner_dept_id TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE wai_attachments ADD COLUMN security_level INTEGER NOT NULL DEFAULT 1`,
+  `ALTER TABLE wai_agent_runs ADD COLUMN completion_tokens INTEGER`,
+  `ALTER TABLE wai_agent_runs ADD COLUMN goal_verification_json TEXT`,
+  `ALTER TABLE wai_message_archives ADD COLUMN content_sha256 TEXT NOT NULL DEFAULT ''`,
+]
+
+const POST_ALTER_INDEXES = [
+  `CREATE INDEX IF NOT EXISTS idx_wai_chunks_acl_pushdown ON wai_chunks (kb_id, security_level, visibility, owner_dept_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_chunks_doc_sec ON wai_chunks (doc_id, security_level)`,
+  `CREATE INDEX IF NOT EXISTS idx_wai_docs_kb_status_folder ON wai_documents (kb_id, status, folder_path)`,
 ]
 
 function convertPlaceholdersToPg(sql: string): string {
@@ -388,6 +433,11 @@ class SqliteAdapter implements WaiDatabase {
       } catch {
         // column already exists
       }
+    }
+    for (const idxStmt of POST_ALTER_INDEXES) {
+      try {
+        this.db.exec(idxStmt)
+      } catch {}
     }
     // Enable SQLite FTS5 full-text index for fast lexical pre-filtering
     try {
@@ -493,6 +543,11 @@ class PostgresAdapter implements WaiDatabase {
       } catch {
         // column already exists
       }
+    }
+    for (const idxStmt of POST_ALTER_INDEXES) {
+      try {
+        await this.pool.query(idxStmt)
+      } catch {}
     }
     // Full-Text Search GIN Index
     try {

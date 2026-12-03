@@ -7,10 +7,11 @@ import type { JobRecord, WaiUserRecord } from './types.js'
 export type JobHandler = (
   job: JobRecord,
   reportProgress: (pct: number) => Promise<void>,
+  signal: AbortSignal,
 ) => Promise<Record<string, unknown>>
 
-const LEASE_TTL_MS = 45_000
-const HEARTBEAT_MS = 15_000
+const DEFAULT_LEASE_TTL_MS = 45_000
+const DEFAULT_HEARTBEAT_MS = 15_000
 
 function rowToJob(r: any): JobRecord {
   return {
@@ -29,6 +30,7 @@ function rowToJob(r: any): JobRecord {
     ownerDeptId: r.owner_dept_id || '',
     workerId: r.worker_id || undefined,
     leaseExpiresAt: r.lease_expires_at || undefined,
+    leaseVersion: Number(r.lease_version || 0),
     nextRunAt: r.next_run_at || undefined,
     contentSha256: r.content_sha256 || undefined,
     createdAt: r.created_at,
@@ -49,21 +51,40 @@ export function sanitizeJobForApi(job: JobRecord): JobRecord {
 
 /**
  * Production SQL-backed Async Job Queue with:
- * - Full-content SHA-256 atomic idempotency deduplication (handles concurrent UNIQUE races)
- * - Multi-node safe Worker Leases (worker_id + lease_expires_at + periodic heartbeat)
- * - Non-blocking persistent backoff scheduling via next_run_at (never sleeps inside a worker slot!)
- * - Resource-level ownership isolation (owner_user_id / owner_dept_id)
+ * - User-scoped atomic idempotency keys (same key by different users never collides!)
+ * - Full-content SHA-256 atomic deduplication
+ * - Multi-node safe Worker Leases + monotonic Fencing Tokens (lease_version)
+ *   preventing stale/zombie workers from overwriting newer worker results!
+ * - Non-blocking persistent exponential backoff + jitter via next_run_at
+ * - Graceful shutdown draining in-flight tasks cleanly
  */
-class AsyncJobQueue {
-  readonly workerId = `wai-${os.hostname()}-${process.pid}-${crypto.randomBytes(2).toString('hex')}`
+export class AsyncJobQueue {
+  readonly workerId: string
+  private readonly leaseTtlMs: number
+  private readonly heartbeatMs: number
   private handlers = new Map<JobRecord['type'], JobHandler>()
   private runningCount = 0
-  private readonly concurrency = 3
+  private readonly concurrency: number
   private timer: NodeJS.Timeout | null = null
   private started = false
+  private shuttingDown = false
+  private activeAbortControllers = new Map<string, AbortController>()
+
+  constructor(opts?: { workerId?: string; concurrency?: number; leaseTtlMs?: number; heartbeatMs?: number }) {
+    this.workerId = opts?.workerId || `wai-${os.hostname()}-${process.pid}-${crypto.randomBytes(2).toString('hex')}`
+    this.concurrency = Math.max(1, opts?.concurrency ?? 3)
+    this.leaseTtlMs = Math.max(500, opts?.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS)
+    this.heartbeatMs = Math.max(200, opts?.heartbeatMs ?? DEFAULT_HEARTBEAT_MS)
+  }
 
   register(type: JobRecord['type'], handler: JobHandler) {
     this.handlers.set(type, handler)
+  }
+
+  /** Computes user-scoped idempotency key so two users cannot collide or hijack each other's business keys */
+  static scopeIdempotencyKey(ownerUserId: string, rawKey: string): string {
+    if (rawKey.startsWith(`u:${ownerUserId}:`)) return rawKey
+    return `u:${ownerUserId}:${rawKey}`
   }
 
   async enqueue(params: {
@@ -76,13 +97,14 @@ class AsyncJobQueue {
     contentSha256?: string
     maxAttempts?: number
   }): Promise<{ job: JobRecord; deduplicated: boolean }> {
-    const key =
+    const rawKey =
       params.idempotencyKey?.trim() ||
       `${params.type}:${crypto.randomBytes(8).toString('hex')}`
+    const scopedKey = AsyncJobQueue.scopeIdempotencyKey(params.ownerUserId, rawKey)
 
     const outcome = await db.transaction(async (tx) => {
-      await tx.advisoryLock(`job:${key}`)
-      const existing = await tx.get(`SELECT * FROM wai_jobs WHERE idempotency_key = ?`, [key])
+      await tx.advisoryLock(`job:${scopedKey}`)
+      const existing = await tx.get(`SELECT * FROM wai_jobs WHERE idempotency_key = ?`, [scopedKey])
       if (existing) {
         const job = rowToJob(existing)
         if (job.status === 'queued' || job.status === 'running' || job.status === 'completed') {
@@ -100,12 +122,12 @@ class AsyncJobQueue {
       const now = new Date().toISOString()
       const id = `job-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
       await tx.run(
-        `INSERT INTO wai_jobs (id, type, idempotency_key, status, payload_json, attempts, max_attempts, progress, created_by, owner_user_id, owner_dept_id, next_run_at, content_sha256, created_at, updated_at)
-         VALUES (?, ?, ?, 'queued', ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO wai_jobs (id, type, idempotency_key, status, payload_json, attempts, max_attempts, progress, created_by, owner_user_id, owner_dept_id, lease_version, next_run_at, content_sha256, created_at, updated_at)
+         VALUES (?, ?, ?, 'queued', ?, 0, ?, 0, ?, ?, ?, 0, ?, ?, ?, ?)`,
         [
           id,
           params.type,
-          key,
+          scopedKey,
           JSON.stringify(params.payload),
           params.maxAttempts ?? 3,
           params.createdBy,
@@ -121,7 +143,7 @@ class AsyncJobQueue {
       return { job: rowToJob(created), deduplicated: false }
     })
 
-    if (!outcome.deduplicated) this.kick()
+    if (!outcome.deduplicated && this.started && !this.shuttingDown) this.kick()
     return outcome
   }
 
@@ -153,7 +175,7 @@ class AsyncJobQueue {
   async start() {
     if (this.started) return
     this.started = true
-    // Multi-node safe startup: ONLY recover jobs whose lease has genuinely expired or lacked a lease!
+    this.shuttingDown = false
     const now = new Date().toISOString()
     await db.run(
       `UPDATE wai_jobs SET status = 'queued', worker_id = NULL, lease_expires_at = NULL, next_run_at = ?, updated_at = ?
@@ -170,22 +192,37 @@ class AsyncJobQueue {
       this.timer = null
     }
     this.started = false
+    this.shuttingDown = true
+  }
+
+  /** Graceful shutdown: stops claiming new jobs, waits for in-flight jobs up to drainTimeoutMs, then aborts remaining */
+  async stopAndDrain(drainTimeoutMs = 5000): Promise<void> {
+    this.stop()
+    const deadline = Date.now() + drainTimeoutMs
+    while (this.runningCount > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    for (const ctrl of this.activeAbortControllers.values()) {
+      ctrl.abort('服务正在优雅停机')
+    }
   }
 
   private kick() {
+    if (!this.started || this.shuttingDown) return
     while (this.runningCount < this.concurrency) {
       this.runningCount++
       void this.claimAndRunNext().then((didRun) => {
         this.runningCount--
-        if (didRun && this.started) this.kick()
+        if (didRun && this.started && !this.shuttingDown) this.kick()
       })
       if (this.runningCount >= this.concurrency) break
     }
   }
 
-  private async claimNextLeased(): Promise<JobRecord | null> {
+  /** Atomically claims next eligible queued or lease-expired job and increments monotonic lease_version Fencing Token */
+  async claimNextLeased(): Promise<JobRecord | null> {
     const nowIso = new Date().toISOString()
-    const leaseIso = new Date(Date.now() + LEASE_TTL_MS).toISOString()
+    const leaseIso = new Date(Date.now() + this.leaseTtlMs).toISOString()
 
     return db.transaction(async (tx) => {
       const candidate = await tx.get(
@@ -197,16 +234,49 @@ class AsyncJobQueue {
       )
       if (!candidate) return null
 
+      const curVersion = Number(candidate.lease_version || 0)
+      const nextVersion = curVersion + 1
+
       const upd = await tx.run(
         `UPDATE wai_jobs
-         SET status = 'running', attempts = attempts + 1, worker_id = ?, lease_expires_at = ?, started_at = COALESCE(started_at, ?), updated_at = ?, progress = 10
-         WHERE id = ? AND (status = 'queued' OR (status = 'running' AND lease_expires_at < ?))`,
-        [this.workerId, leaseIso, nowIso, nowIso, candidate.id, nowIso],
+         SET status = 'running', attempts = attempts + 1, worker_id = ?, lease_expires_at = ?, lease_version = ?, started_at = COALESCE(started_at, ?), updated_at = ?, progress = 10
+         WHERE id = ? AND lease_version = ? AND (status = 'queued' OR (status = 'running' AND lease_expires_at < ?))`,
+        [this.workerId, leaseIso, nextVersion, nowIso, nowIso, candidate.id, curVersion, nowIso],
       )
       if (upd.changes === 0) return null
       const claimed = await tx.get(`SELECT * FROM wai_jobs WHERE id = ?`, [candidate.id])
       return claimed ? rowToJob(claimed) : null
     })
+  }
+
+  /**
+   * Fenced completion update: ONLY succeeds if this worker still holds the exact (worker_id, lease_version) fencing token!
+   * Prevents a stalled/zombie worker from overwriting a newer worker's result after lease expiry.
+   */
+  async commitCompletedFenced(jobId: string, leaseVersion: number, result: Record<string, unknown>): Promise<boolean> {
+    const doneAt = new Date().toISOString()
+    const upd = await db.run(
+      `UPDATE wai_jobs
+       SET status = 'completed', progress = 100, result_json = ?, error = NULL, worker_id = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ?
+       WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'running'`,
+      [JSON.stringify(result || {}), doneAt, doneAt, jobId, this.workerId, leaseVersion],
+    )
+    return upd.changes === 1
+  }
+
+  /** Fenced failure update: checks (worker_id, lease_version) before writing retry/dead state */
+  async commitFailedFenced(job: JobRecord, errorMsg: string): Promise<boolean> {
+    const failAt = new Date().toISOString()
+    const isDead = job.attempts >= job.maxAttempts
+    const backoffMs = Math.min(30_000, 600 * 2 ** job.attempts + Math.floor(Math.random() * 400))
+    const nextRunAt = isDead ? null : new Date(Date.now() + backoffMs).toISOString()
+    const upd = await db.run(
+      `UPDATE wai_jobs
+       SET status = ?, error = ?, worker_id = NULL, lease_expires_at = NULL, next_run_at = ?, updated_at = ?, finished_at = ?
+       WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'running'`,
+      [isDead ? 'dead' : 'queued', errorMsg, nextRunAt, failAt, isDead ? failAt : null, job.id, this.workerId, job.leaseVersion],
+    )
+    return upd.changes === 1
   }
 
   private async claimAndRunNext(): Promise<boolean> {
@@ -222,52 +292,49 @@ class AsyncJobQueue {
     if (!handler) {
       const ts = new Date().toISOString()
       await db.run(
-        `UPDATE wai_jobs SET status = 'dead', error = ?, worker_id = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ? WHERE id = ?`,
-        [`未注册任务处理器: ${job.type}`, ts, ts, job.id],
+        `UPDATE wai_jobs SET status = 'dead', error = ?, worker_id = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ? WHERE id = ? AND worker_id = ? AND lease_version = ?`,
+        [`未注册任务处理器: ${job.type}`, ts, ts, job.id, this.workerId, job.leaseVersion],
       )
       return true
     }
 
-    // Periodic lease heartbeat so long jobs never lose ownership while healthy
+    const ctrl = new AbortController()
+    this.activeAbortControllers.set(job.id, ctrl)
+
+    // Fenced periodic lease heartbeat
     const heartbeat = setInterval(() => {
-      const nextLease = new Date(Date.now() + LEASE_TTL_MS).toISOString()
+      const nextLease = new Date(Date.now() + this.leaseTtlMs).toISOString()
       void db
-        .run(`UPDATE wai_jobs SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND worker_id = ?`, [
-          nextLease,
-          new Date().toISOString(),
-          job!.id,
-          this.workerId,
-        ])
+        .run(
+          `UPDATE wai_jobs SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'running'`,
+          [nextLease, new Date().toISOString(), job!.id, this.workerId, job!.leaseVersion],
+        )
+        .then((res) => {
+          if (res.changes === 0) ctrl.abort('任务租约已失效，停止当前过期 Worker 执行')
+        })
         .catch(() => {})
-    }, HEARTBEAT_MS)
+    }, this.heartbeatMs)
 
     try {
-      const result = await handler(job, async (pct: number) => {
-        const clamped = Math.max(0, Math.min(99, Math.round(pct)))
-        const nextLease = new Date(Date.now() + LEASE_TTL_MS).toISOString()
-        await db.run(
-          `UPDATE wai_jobs SET progress = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND worker_id = ?`,
-          [clamped, nextLease, new Date().toISOString(), job!.id, this.workerId],
-        )
-      })
-      const doneAt = new Date().toISOString()
-      await db.run(
-        `UPDATE wai_jobs SET status = 'completed', progress = 100, result_json = ?, error = NULL, worker_id = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ? WHERE id = ?`,
-        [JSON.stringify(result || {}), doneAt, doneAt, job.id],
+      const result = await handler(
+        job,
+        async (pct: number) => {
+          const clamped = Math.max(0, Math.min(99, Math.round(pct)))
+          const nextLease = new Date(Date.now() + this.leaseTtlMs).toISOString()
+          await db.run(
+            `UPDATE wai_jobs SET progress = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND worker_id = ? AND lease_version = ? AND status = 'running'`,
+            [clamped, nextLease, new Date().toISOString(), job!.id, this.workerId, job!.leaseVersion],
+          )
+        },
+        ctrl.signal,
       )
+      await this.commitCompletedFenced(job.id, job.leaseVersion, result)
     } catch (err: any) {
       const msg = String(err?.message || err)
-      const failAt = new Date().toISOString()
-      const isDead = job.attempts >= job.maxAttempts
-      // Non-blocking persistent exponential backoff + jitter via next_run_at!
-      const backoffMs = Math.min(30_000, 600 * 2 ** job.attempts + Math.floor(Math.random() * 400))
-      const nextRunAt = isDead ? null : new Date(Date.now() + backoffMs).toISOString()
-      await db.run(
-        `UPDATE wai_jobs SET status = ?, error = ?, worker_id = NULL, lease_expires_at = NULL, next_run_at = ?, updated_at = ?, finished_at = ? WHERE id = ?`,
-        [isDead ? 'dead' : 'queued', msg, nextRunAt, failAt, isDead ? failAt : null, job.id],
-      )
+      await this.commitFailedFenced(job, msg)
     } finally {
       clearInterval(heartbeat)
+      this.activeAbortControllers.delete(job.id)
     }
     return true
   }

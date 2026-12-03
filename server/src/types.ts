@@ -90,6 +90,10 @@ export interface KnowledgeChunkRecord {
   acl: DocumentAcl
   embedding?: number[]
   embeddingModel?: string
+  embeddingProvider?: string
+  embeddingDim?: number
+  embeddingNormalized?: boolean
+  embeddingCreatedAt?: string
 }
 
 export interface KnowledgeDocRecord {
@@ -220,6 +224,11 @@ export interface AgentConfigRecord {
   updatedAt: string
 }
 
+export interface SkillReferenceDoc {
+  name: string
+  content: string
+}
+
 export interface SkillRecord {
   id: string
   name: string
@@ -228,6 +237,7 @@ export interface SkillRecord {
   triggerHints: string[]
   markdownBody: string
   requiredTools: string[]
+  references?: SkillReferenceDoc[]
   hasScripts: boolean
   scriptFiles: string[]
   scriptApproved: boolean
@@ -252,6 +262,7 @@ export interface McpServerRecord {
   envKeys?: string[]
   authEnc?: string
   authMasked?: string
+  allowedDeptIds?: string[]
   status: 'online' | 'offline' | 'error'
   lastError?: string
   lastConnectedAt?: string
@@ -281,6 +292,7 @@ export interface SessionRecord {
   agentId: string
   title: string
   compactedSummary: string
+  compactedSourceDocIds?: string[]
   lastPrefixFingerprint: string
   createdAt: string
   updatedAt: string
@@ -308,6 +320,7 @@ export interface MessageArchiveRecord {
   messageCount: number
   summaryText: string
   rawMessages: Array<{ role: string; content: string; createdAt: string }>
+  contentSha256?: string
   createdAt: string
 }
 
@@ -315,9 +328,14 @@ export interface PinnedFactRecord {
   id: string
   sessionId: string
   ownerUserId: string
+  factType?: 'constraint' | 'decision' | 'reference' | 'user_note'
   content: string
+  source?: string
   sourceDocIds: string[]
+  securityLevel?: ClearanceLevel
+  verificationStatus?: 'user_confirmed' | 'doc_verified' | 'unverified'
   createdAt: string
+  updatedAt?: string
 }
 
 export interface AttachmentRecord {
@@ -331,17 +349,46 @@ export interface AttachmentRecord {
   storagePath: string
   parsedText: string
   tokenCount: number
+  securityLevel?: ClearanceLevel
   sha256: string
   createdAt: string
 }
 
 export type AgentRunStatus =
+  | 'queued'
   | 'running'
   | 'waiting_approval'
   | 'completed'
+  | 'partial_completed'
   | 'failed'
   | 'cancelled'
   | 'timed_out'
+  | 'execution_unknown'
+
+export interface GoalVerificationResult {
+  outcome: 'achieved' | 'partial' | 'insufficient_evidence' | 'failed' | 'waiting_approval' | 'cancelled' | 'timed_out' | 'execution_unknown'
+  reason: string
+  checkedToolReceipts: number
+  citationCount: number
+  missingRequirements: string[]
+}
+
+export interface ExecutionTraceSpan {
+  spanId: string
+  parentSpanId?: string
+  runId: string
+  sessionId: string
+  userId: string
+  agentId: string
+  kind: 'run' | 'router' | 'rag' | 'skill' | 'llm' | 'tool_proposed' | 'tool_exec' | 'approval' | 'dlp' | 'verify'
+  name: string
+  toolCallId?: string
+  status: 'ok' | 'error' | 'denied' | 'waiting_approval' | 'degraded'
+  startedAt: string
+  endedAt: string
+  durationMs: number
+  attributes?: Record<string, unknown>
+}
 
 export interface AgentRunRecord {
   id: string
@@ -353,13 +400,15 @@ export interface AgentRunRecord {
   status: AgentRunStatus
   turns: number
   toolCalls: number
-  ttftMs?: number
+  ttftMs?: number | null
   totalMs?: number
   promptTokens?: number
+  completionTokens?: number
   cachedTokens?: number
   cacheHitRate?: number | null
   cacheSource?: string
   degradedReason?: string
+  goalVerification?: GoalVerificationResult
   error?: string
   createdAt: string
   updatedAt: string
@@ -378,7 +427,8 @@ export interface ToolApprovalRecord {
   sanitizedArgs: Record<string, unknown>
   rawArgsEnc: string
   resumeStateJson: string
-  status: 'waiting_approval' | 'approved' | 'rejected'
+  idempotencyKey?: string
+  status: 'waiting_approval' | 'claiming' | 'approved' | 'rejected' | 'revoked'
   resolvedBy?: string
   resolvedAt?: string
   createdAt: string
@@ -465,7 +515,7 @@ export interface WaiGeneralConfig {
 
 export interface JobRecord {
   id: string
-  type: 'doc.ingest' | 'cloud.sync' | 'doc.reacl'
+  type: 'doc.ingest' | 'cloud.sync' | 'doc.reacl' | 'doc.reembed'
   idempotencyKey: string
   status: 'queued' | 'running' | 'completed' | 'failed' | 'dead'
   payload: Record<string, unknown>
@@ -479,6 +529,7 @@ export interface JobRecord {
   ownerDeptId: string
   workerId?: string
   leaseExpiresAt?: string
+  leaseVersion: number
   nextRunAt?: string
   contentSha256?: string
   createdAt: string

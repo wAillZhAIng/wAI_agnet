@@ -1,14 +1,15 @@
 import crypto from 'node:crypto'
 import type { NextFunction, Request, Response } from 'express'
+import { getAuthSigningSecret } from './security/crypto.js'
 import { repo } from './store.js'
 import type { ClearanceLevel, UserRoleCode, WaiUserPublic, WaiUserRecord } from './types.js'
 
-const TOKEN_SECRET = process.env.WAI_AUTH_SECRET || 'wai-local-hmac-secret-2026'
 const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
 const PUBLIC_ALLOWLIST: Array<{ method: string; pattern: RegExp }> = [
   { method: 'POST', pattern: /^\/api\/wai\/auth\/login$/ },
   { method: 'POST', pattern: /^\/api\/wai\/auth\/register$/ },
+  { method: 'POST', pattern: /^\/api\/wai\/auth\/bootstrap$/ },
   { method: 'GET', pattern: /^\/api\/wai\/auth\/public-info$/ },
   { method: 'GET', pattern: /^\/api\/wai\/invites\/verify\/[^/]+$/ },
   { method: 'GET', pattern: /^\/health$/ },
@@ -61,7 +62,7 @@ interface TokenPayload {
 export function signAuthToken(userId: string): string {
   const payload: TokenPayload = { uid: userId, exp: Date.now() + TOKEN_TTL_MS }
   const encoded = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url')
-  const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(encoded).digest('base64url')
+  const sig = crypto.createHmac('sha256', getAuthSigningSecret()).update(encoded).digest('base64url')
   return `${encoded}.${sig}`
 }
 
@@ -69,7 +70,7 @@ export function verifyAuthToken(token: string): TokenPayload | null {
   const parts = token.split('.')
   if (parts.length !== 2) return null
   const [encoded, sig] = parts
-  const expected = crypto.createHmac('sha256', TOKEN_SECRET).update(encoded).digest('base64url')
+  const expected = crypto.createHmac('sha256', getAuthSigningSecret()).update(encoded).digest('base64url')
   if (sig.length !== expected.length) return null
   if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null
   try {
@@ -154,8 +155,8 @@ export function requireSuperAdmin(req: Request, res: Response, next: NextFunctio
   }
   if (req.waiAuth.realUser.role !== 'super_admin') {
     void repo.addAudit(
-      req.waiAuth.effectiveUser.id,
-      req.waiAuth.effectiveUser.displayName,
+      req.waiAuth.realUser.id,
+      req.waiAuth.realUser.displayName,
       'auth.denied',
       req.path,
       `越权访问管理接口被拦截 (role=${req.waiAuth.realUser.role})`,

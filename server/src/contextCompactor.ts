@@ -10,12 +10,14 @@ export interface CompactableMessage {
   content: string
   thinking?: string
   ragContext?: string
+  sourceDocIds?: string[]
   hasPendingToolCall?: boolean
   createdAt?: string
 }
 
 export interface CompactionResult {
   summary: string
+  sourceDocIds: string[]
   keptMessages: CompactableMessage[]
   archivedCount: number
   compactedCount: number
@@ -23,65 +25,100 @@ export interface CompactionResult {
   tokensAfter: number
   savedTokens: number
   archiveId?: string
+  contentSha256?: string
   method: 'llm_summary' | 'micro_and_extractive'
 }
 
-export function estimateMessageTokens(m: CompactableMessage, includeThinking = false): number {
-  let total = 6 + tokenManager.countScaled(m.content)
-  if (m.ragContext) total += tokenManager.countScaled(m.ragContext)
-  if (includeThinking && m.thinking) total += tokenManager.countScaled(m.thinking)
+export function estimateMessageTokens(m: CompactableMessage, includeThinking = false, modelKey?: string): number {
+  let total = 6 + tokenManager.countScaled(m.content, modelKey)
+  if (m.ragContext) total += tokenManager.countScaled(m.ragContext, modelKey)
+  if (includeThinking && m.thinking) total += tokenManager.countScaled(m.thinking, modelKey)
   return total
 }
 
 /**
- * Computes exact per-slot token budget across ALL context layers (System, Pinned Facts,
- * Memories, Skills, Tool definitions, Attachments, Dynamic RAG, and History).
+ * Computes exact per-model token budget across ALL context layers:
+ * Effective Input Budget = Effective Context Window − Output Reserve − Applicable Reasoning Reserve − Safety Margin
  */
 export function evaluateExactTokenBudget(params: {
   contextWindow: number
+  /** Only divide by parallelSlots when confirmed shared-pool mode (default 1 = per-request window) */
+  effectiveRequestWindow?: number
   parallelSlots?: number
   outputReserveTokens: number
   thinkingBudgetTokens: number
+  safetyMarginTokens?: number
+  modelKey?: string
   systemText: string
   pinnedFactsText: string
   memoryText: string
+  checkpointText?: string
   skillsAndToolsText: string
   attachmentsText: string
   historyMessages: Array<{ role: string; content: string }>
   currentUserText: string
 }) {
-  const slots = Math.max(1, params.parallelSlots || 1)
-  const perSlot = Math.max(2048, Math.floor((params.contextWindow || 32768) / slots))
-  const outRes = Math.min(Math.floor(perSlot * 0.25), params.outputReserveTokens || 2048)
-  const thinkRes = Math.min(Math.floor(perSlot * 0.3), params.thinkingBudgetTokens || 0)
-  const effectiveInputLimit = Math.max(1024, perSlot - outRes - thinkRes)
+  const effectiveWindow = params.effectiveRequestWindow
+    ? Math.max(2048, params.effectiveRequestWindow)
+    : Math.max(2048, Math.floor((params.contextWindow || 32768) / Math.max(1, params.parallelSlots || 1)))
+  const outRes = Math.min(Math.floor(effectiveWindow * 0.25), params.outputReserveTokens || 2048)
+  // Avoid double-counting reasoning reserve when thinkingBudget is 0
+  const thinkRes = Math.min(Math.floor(effectiveWindow * 0.25), Math.max(0, params.thinkingBudgetTokens || 0))
+  const safetyMargin = params.safetyMarginTokens ?? Math.min(512, Math.max(128, Math.floor(effectiveWindow * 0.03)))
+  const effectiveInputLimit = Math.max(1024, effectiveWindow - outRes - thinkRes - safetyMargin)
 
+  const mk = params.modelKey
   const breakdown = {
-    system: tokenManager.countScaled(params.systemText) + 12,
-    pinnedFacts: tokenManager.countScaled(params.pinnedFactsText),
-    memory: tokenManager.countScaled(params.memoryText),
-    skillsAndTools: tokenManager.countScaled(params.skillsAndToolsText),
-    attachments: tokenManager.countScaled(params.attachmentsText),
-    history: params.historyMessages.reduce((acc, m) => acc + 6 + tokenManager.countScaled(m.content), 0),
-    currentUser: 6 + tokenManager.countScaled(params.currentUserText),
+    chatTemplate: 24,
+    system: tokenManager.countScaled(params.systemText, mk) + 12,
+    pinnedFacts: tokenManager.countScaled(params.pinnedFactsText, mk),
+    memory: tokenManager.countScaled(params.memoryText, mk),
+    checkpoint: tokenManager.countScaled(params.checkpointText || '', mk),
+    skillsAndTools: tokenManager.countScaled(params.skillsAndToolsText, mk),
+    attachments: tokenManager.countScaled(params.attachmentsText, mk),
+    history: params.historyMessages.reduce((acc, m) => acc + 6 + tokenManager.countScaled(m.content, mk), 0),
+    currentUser: 6 + tokenManager.countScaled(params.currentUserText, mk),
   }
   const usedInputTokens =
+    breakdown.chatTemplate +
     breakdown.system +
     breakdown.pinnedFacts +
     breakdown.memory +
+    breakdown.checkpoint +
     breakdown.skillsAndTools +
     breakdown.attachments +
     breakdown.history +
     breakdown.currentUser
 
   return {
-    perSlotWindow: perSlot,
+    effectiveWindow,
     effectiveInputLimit,
+    safetyMargin,
     usedInputTokens,
     overflowTokens: Math.max(0, usedInputTokens - effectiveInputLimit),
     usageRatio: usedInputTokens / effectiveInputLimit,
+    precision: tokenManager.getPrecision(mk),
     breakdown,
   }
+}
+
+/** Level 1 Micro-Compaction: strips redundant old thinking, duplicate RAG blocks, and oversized old tool outputs */
+export function microCompactMessages(messages: CompactableMessage[]): CompactableMessage[] {
+  return messages.map((m, idx) => {
+    const isLatest = idx >= messages.length - 2
+    if (isLatest) return m
+    let content = m.content
+    // Trim oversized old tool results while preserving tool_call structure
+    if (m.role === 'tool' && content.length > 1600) {
+      content = content.slice(0, 1200) + `\n…[历史工具输出已微压缩，原长 ${content.length} 字符]`
+    }
+    return {
+      ...m,
+      content,
+      thinking: undefined,
+      ragContext: undefined,
+    }
+  })
 }
 
 function buildDeterministicCheckpoint(previousSummary: string, olderMessages: CompactableMessage[]): string {
@@ -103,7 +140,7 @@ function buildDeterministicCheckpoint(previousSummary: string, olderMessages: Co
     }
   }
 
-  const lines: string[] = ['【上下文自动压缩检查点 (Context Checkpoint)】']
+  const lines: string[] = ['【上下文自动压缩检查点 (Rolling Checkpoint)】']
   if (previousSummary.trim()) {
     lines.push('• 早期摘要延续：' + previousSummary.replace(/\s+/g, ' ').slice(0, 260))
   }
@@ -114,41 +151,50 @@ function buildDeterministicCheckpoint(previousSummary: string, olderMessages: Co
 }
 
 /**
- * Compacts older conversation turns while:
- * 1. NEVER splitting or evicting an unfinished ReAct tool-call chain
- * 2. Archiving raw compacted messages into `wai_message_archives` for audit & recall
- * 3. Preserving Pinned Facts intact outside the compaction window
+ * Multi-Level High/Low Watermark Context Compaction:
+ * - Level 1: Micro-Compaction (strip old thinking & oversized historical tool payloads)
+ * - Level 2: Rolling Checkpoint (structured handoff summary preserving sourceDocIds provenance!)
+ * - Level 3: Cold Archive (persisted to `wai_message_archives` with SHA-256 content integrity hash)
+ * - Atomic Turn Group & Tool-Call Chain protection (NEVER splits an unfinished assistant->tool chain!)
  */
 export async function compactConversation(params: {
   messages: CompactableMessage[]
   previousSummary?: string
+  previousSourceDocIds?: string[]
   keepRecent?: number
   sessionId?: string
   ownerUserId?: string
+  modelKey?: string
 }): Promise<CompactionResult> {
   const policy = await repo.getContextPolicy()
   const keepRecent = Math.max(2, params.keepRecent ?? policy.keepRecentMessages ?? 4)
   const previousSummary = params.previousSummary || ''
-  const all = params.messages || []
+  const prevDocs = new Set<string>(params.previousSourceDocIds || [])
+  const all = microCompactMessages(params.messages || [])
 
   const tokensBefore =
-    tokenManager.countScaled(previousSummary) +
-    all.reduce((acc, m) => acc + estimateMessageTokens(m, true), 0)
+    tokenManager.countScaled(previousSummary, params.modelKey) +
+    (params.messages || []).reduce((acc, m) => acc + estimateMessageTokens(m, true, params.modelKey), 0)
 
-  // Protect any trailing unfinished tool-call chain from being split
+  // Protect atomic Turn Groups & unfinished tool-call chains from splitting
   let splitIdx = Math.max(0, all.length - keepRecent)
-  while (splitIdx > 0 && (all[splitIdx]?.role === 'tool' || all[splitIdx - 1]?.hasPendingToolCall)) {
+  while (
+    splitIdx > 0 &&
+    (all[splitIdx]?.role === 'tool' ||
+      all[splitIdx]?.role === 'assistant' ||
+      all[splitIdx - 1]?.hasPendingToolCall)
+  ) {
     splitIdx--
   }
 
   if (splitIdx <= 0) {
-    const pruned = all.map((m, i) => (i < all.length - 1 ? { ...m, thinking: undefined } : m))
     const tokensAfter =
-      tokenManager.countScaled(previousSummary) +
-      pruned.reduce((acc, m) => acc + estimateMessageTokens(m, false), 0)
+      tokenManager.countScaled(previousSummary, params.modelKey) +
+      all.reduce((acc, m) => acc + estimateMessageTokens(m, false, params.modelKey), 0)
     return {
       summary: previousSummary,
-      keptMessages: pruned,
+      sourceDocIds: Array.from(prevDocs),
+      keptMessages: all,
       archivedCount: 0,
       compactedCount: 0,
       tokensBefore,
@@ -159,10 +205,14 @@ export async function compactConversation(params: {
   }
 
   const older = all.slice(0, splitIdx)
+  for (const m of older) {
+    for (const d of m.sourceDocIds || []) prevDocs.add(d)
+  }
   const keptMessages = all.slice(splitIdx).map((m) => ({
     id: m.id,
     role: m.role,
     content: m.content,
+    sourceDocIds: m.sourceDocIds,
     hasPendingToolCall: m.hasPendingToolCall,
     createdAt: m.createdAt,
   }))
@@ -178,7 +228,7 @@ export async function compactConversation(params: {
       if (runningChat.apiKey) headers['Authorization'] = `Bearer ${runningChat.apiKey}`
 
       const transcript = older
-        .map((m) => `[${m.role === 'user' ? '用户' : '助手'}]: ${m.content.slice(0, 1200)}`)
+        .map((m) => `[${m.role === 'user' ? '用户' : m.role === 'tool' ? '工具' : '助手'}]: ${m.content.slice(0, 1200)}`)
         .join('\n')
 
       const prompt = [
@@ -212,7 +262,7 @@ export async function compactConversation(params: {
         method = 'llm_summary'
       }
     } catch {
-      // fallback below
+      // deterministic checkpoint fallback below
     }
   }
 
@@ -220,9 +270,17 @@ export async function compactConversation(params: {
     summary = buildDeterministicCheckpoint(previousSummary, older)
   }
 
-  // Persist cold history archive if sessionId & ownerUserId provided
+  const combinedSourceDocIds = Array.from(prevDocs)
   let archiveId: string | undefined
+  let contentSha256: string | undefined
+
   if (params.sessionId && params.ownerUserId && older.length > 0) {
+    const rawPayload = older.map((m) => ({
+      role: m.role,
+      content: m.content,
+      createdAt: m.createdAt || new Date().toISOString(),
+    }))
+    contentSha256 = crypto.createHash('sha256').update(JSON.stringify(rawPayload)).digest('hex')
     archiveId = `arch-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`
     const now = new Date().toISOString()
     await repo.archiveMessagesBatch(
@@ -233,27 +291,29 @@ export async function compactConversation(params: {
         batchLabel: `归档批次 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })} (${older.length} 条)`,
         messageCount: older.length,
         summaryText: summary,
-        rawMessages: older.map((m) => ({
-          role: m.role,
-          content: m.content,
-          createdAt: m.createdAt || now,
-        })),
+        rawMessages: rawPayload,
+        contentSha256,
         createdAt: now,
       },
       older.map((m) => m.id).filter(Boolean) as string[],
     )
     const sess = await repo.findSessionForUser(params.sessionId, params.ownerUserId)
     if (sess) {
-      await repo.upsertSession({ ...sess, compactedSummary: summary })
+      await repo.upsertSession({
+        ...sess,
+        compactedSummary: summary,
+        compactedSourceDocIds: combinedSourceDocIds,
+      })
     }
   }
 
   const tokensAfter =
-    tokenManager.countScaled(summary) +
-    keptMessages.reduce((acc, m) => acc + estimateMessageTokens(m, false), 0)
+    tokenManager.countScaled(summary, params.modelKey) +
+    keptMessages.reduce((acc, m) => acc + estimateMessageTokens(m, false, params.modelKey), 0)
 
   return {
     summary,
+    sourceDocIds: combinedSourceDocIds,
     keptMessages,
     archivedCount: archiveId ? older.length : 0,
     compactedCount: older.length,
@@ -261,6 +321,7 @@ export async function compactConversation(params: {
     tokensAfter,
     savedTokens: Math.max(0, tokensBefore - tokensAfter),
     archiveId,
+    contentSha256,
     method,
   }
 }

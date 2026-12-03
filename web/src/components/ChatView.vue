@@ -933,6 +933,9 @@ async function sendMessage() {
         scope: scopeToSend,
       },
       {
+        onRun(info) {
+          if (info?.runId) activeRunId.value = info.runId
+        },
         onStep(step) {
           if (step?.runId) activeRunId.value = step.runId
           assistantMsg.steps = [...(assistantMsg.steps || []), step]

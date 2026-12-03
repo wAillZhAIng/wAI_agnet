@@ -165,34 +165,49 @@ export function cosineSimilarity(a?: number[], b?: number[]): number {
   return denom > 0 ? dot / denom : 0
 }
 
-export async function embedTexts(texts: string[]): Promise<{ vectors: number[][]; modelLabel: string }> {
-  if (!texts.length) return { vectors: [], modelLabel: 'none' }
+export async function embedTexts(
+  texts: string[],
+  opts?: { signal?: AbortSignal; maxSecurityLevel?: ClearanceLevel },
+): Promise<{ vectors: number[][]; modelLabel: string; provider: 'llama.cpp' | 'embedding_api' | 'local_hash_fallback' }> {
+  if (!texts.length) return { vectors: [], modelLabel: 'none', provider: 'local_hash_fallback' }
 
   const runningEmbed = await llamaManager.findRunningByRole('embedding')
   const models = await repo.listModels(true)
   const configuredEmbed = models.find((m) => m.type === 'Embedding' && m.endpoint && m.source !== 'llama.cpp')
 
+  // Data Egress Policy: Do NOT send L3/L4 content to an external Embedding API!
+  const allowConfigured =
+    configuredEmbed && (!configuredEmbed.isExternal || (opts?.maxSecurityLevel ?? 4) <= 2)
+
   const targetEndpoint = runningEmbed
     ? `${llamaManager.getBaseUrl(runningEmbed)}/v1/embeddings`
-    : configuredEmbed
-      ? `${configuredEmbed.endpoint.replace(/\/+$/, '')}/embeddings`
+    : allowConfigured
+      ? `${configuredEmbed!.endpoint.replace(/\/+$/, '')}/embeddings`
       : ''
   const targetModel = runningEmbed?.name || configuredEmbed?.modelId || configuredEmbed?.name || 'local-embed'
   const apiKey = runningEmbed?.apiKey || configuredEmbed?.apiKey || ''
 
   if (targetEndpoint) {
-    const release = await concurrencyGovernor.acquire('embedding', 4)
+    const release = await concurrencyGovernor.acquire('bg:embedding', 4, {
+      maxQueueDepth: 32,
+      timeoutMs: 12_000,
+      signal: opts?.signal,
+    })
     try {
       const vectors = await circuitBreakers.execute('embedding', () =>
         withRetry(
           async () => {
             const headers: Record<string, string> = { 'Content-Type': 'application/json' }
             if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`
+            const sig = opts?.signal
+              ? AbortSignal.any([opts.signal, AbortSignal.timeout(15000)])
+              : AbortSignal.timeout(15000)
             const res = await fetch(targetEndpoint, {
               method: 'POST',
               headers,
               body: JSON.stringify({ model: targetModel, input: texts }),
-              signal: AbortSignal.timeout(15000),
+              redirect: 'error',
+              signal: sig,
             })
             if (!res.ok) throw new Error(`Embedding HTTP ${res.status}`)
             const json: any = await res.json()
@@ -200,12 +215,17 @@ export async function embedTexts(texts: string[]): Promise<{ vectors: number[][]
             if (arr.length !== texts.length) throw new Error('Embedding 维度数量不匹配')
             return arr
           },
-          { maxAttempts: 2 },
+          { maxAttempts: 2, signal: opts?.signal },
         ),
       )
-      return { vectors, modelLabel: targetModel }
-    } catch {
-      // fall back to deterministic local hash vector when offline
+      return {
+        vectors,
+        modelLabel: targetModel,
+        provider: runningEmbed ? 'llama.cpp' : 'embedding_api',
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') throw err
+      // Explicit degraded fallback to deterministic local hash vector when offline
     } finally {
       release()
     }
@@ -214,12 +234,14 @@ export async function embedTexts(texts: string[]): Promise<{ vectors: number[][]
   return {
     vectors: texts.map((t) => localFeatureHashEmbedding(t)),
     modelLabel: 'local-hash-256d',
+    provider: 'local_hash_fallback',
   }
 }
 
 async function rerankCandidates(
   query: string,
   candidates: Array<{ idx: number; text: string }>,
+  signal?: AbortSignal,
 ): Promise<{ scores: Map<number, number>; usedModel: string } | null> {
   if (!candidates.length) return null
   const runningRerank = await llamaManager.findRunningByRole('rerank')
@@ -232,6 +254,7 @@ async function rerankCandidates(
         async () => {
           const headers: Record<string, string> = { 'Content-Type': 'application/json' }
           if (runningRerank.apiKey) headers['Authorization'] = `Bearer ${runningRerank.apiKey}`
+          const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000)
           const res = await fetch(endpoint, {
             method: 'POST',
             headers,
@@ -241,7 +264,8 @@ async function rerankCandidates(
               documents: candidates.map((c) => c.text),
               top_n: candidates.length,
             }),
-            signal: AbortSignal.timeout(10000),
+            redirect: 'error',
+            signal: sig,
           })
           if (!res.ok) throw new Error(`Rerank HTTP ${res.status}`)
           const json: any = await res.json()
@@ -253,11 +277,12 @@ async function rerankCandidates(
           }
           return out
         },
-        { maxAttempts: 2 },
+        { maxAttempts: 2, signal },
       ),
     )
     return { scores, usedModel: runningRerank.name }
-  } catch {
+  } catch (err: any) {
+    if (err?.name === 'AbortError') throw err
     return null
   }
 }
@@ -390,15 +415,18 @@ export async function hybridSearchAuthorized(params: {
   kbIds?: string[]
   includeSharedSpace?: boolean
   scope?: QueryScopeSelection
+  strictEmptyScope?: boolean
   maxAllowedSecurityLevel?: ClearanceLevel
   topK?: number
   skipDlpWrite?: boolean
+  signal?: AbortSignal
 }): Promise<{
   hits: SafeRetrievedChunk[]
   retrievalEngine: string
   rerankEngine?: string
   dlpTriggeredCount: number
   latencyMs: number
+  candidatesEvaluated: number
 }> {
   const startedAt = Date.now()
   const {
@@ -407,26 +435,98 @@ export async function hybridSearchAuthorized(params: {
     kbIds,
     includeSharedSpace = true,
     scope,
+    strictEmptyScope = false,
     maxAllowedSecurityLevel = 4,
     topK = 5,
     skipDlpWrite = false,
+    signal,
   } = params
 
-  const effectiveKbIds = scope?.kbIds?.length ? scope.kbIds : kbIds
+  const indexTagBase = db.hasPgVector ? 'pgvector-HNSW+GIN' : db.hasSqliteFts5 ? 'SQLite-FTS5+SQLPushdown' : 'SQLPushdown+BM25'
+  if (strictEmptyScope) {
+    return {
+      hits: [],
+      retrievalEngine: `Hybrid(${indexTagBase})`,
+      dlpTriggeredCount: 0,
+      latencyMs: Date.now() - startedAt,
+      candidatesEvaluated: 0,
+    }
+  }
+
+  let effectiveKbIds: string[] | undefined = kbIds
+  if (scope?.kbIds?.length) {
+    effectiveKbIds = kbIds?.length ? scope.kbIds.filter((id) => kbIds.includes(id)) : scope.kbIds
+  }
   const effectiveFolders = scope?.folderPaths?.filter(Boolean) || []
   const effectiveDocIds = scope?.docIds?.filter(Boolean) || []
-  const effectiveIncludeShared = scope?.includeSharedSpace !== undefined ? scope.includeSharedSpace : includeSharedSpace
-  const hasExplicitScope =
-    Boolean(effectiveKbIds?.length) || effectiveFolders.length > 0 || effectiveDocIds.length > 0
+  const effectiveIncludeShared =
+    scope?.includeSharedSpace !== undefined ? includeSharedSpace && scope.includeSharedSpace : includeSharedSpace
 
-  const [docs, allChunks, ftsBoostMap] = await Promise.all([
-    repo.listDocuments(),
-    repo.listAllChunks(),
-    queryFullTextIndex(query, 80),
+  if (effectiveKbIds && effectiveKbIds.length === 0 && !effectiveIncludeShared) {
+    return {
+      hits: [],
+      retrievalEngine: `Hybrid(${indexTagBase})`,
+      dlpTriggeredCount: 0,
+      latencyMs: Date.now() - startedAt,
+      candidatesEvaluated: 0,
+    }
+  }
+
+  const maxEffectiveSecurity = Math.min(
+    maxAllowedSecurityLevel,
+    user.role === 'super_admin' ? 4 : user.clearanceLevel,
+  ) as ClearanceLevel
+
+  // Step 1A: Indexed Full-Text Recall (FTS5 / PG GIN) + Query Embedding + PG HNSW ANN
+  const [ftsBoostMap, embedResult] = await Promise.all([
+    queryFullTextIndex(query, Math.max(80, topK * 12)),
+    embedTexts([query], { signal, maxSecurityLevel: maxEffectiveSecurity }),
   ])
-  const docMap = new Map(docs.map((d) => [d.id, d]))
+  const qVec = embedResult.vectors[0]
+  const embedLabel = embedResult.modelLabel
+  const hnswScores = await queryPgVectorHnsw(qVec, Math.max(60, topK * 10))
 
-  // Step 1: Hard ACL Pre-Filter + External-Model L3/L4 Egress Cap + @ Scope Filter
+  // Step 1B: SQL Pushdown Candidate Fetching (NEVER loads full chunk table into Node.js memory!)
+  const userDepts = getUserDepts(user)
+  const preRankedIds = Array.from(new Set([...ftsBoostMap.keys(), ...hnswScores.keys()]))
+  let sqlCandidates =
+    preRankedIds.length > 0
+      ? await repo.queryAuthorizedCandidateChunks({
+          maxSecurityLevel: maxEffectiveSecurity,
+          kbIds: effectiveKbIds,
+          allowSharedSpace: effectiveIncludeShared,
+          folderPaths: effectiveFolders,
+          docIds: effectiveDocIds,
+          candidateChunkIds: preRankedIds,
+          userDepts,
+          userId: user.id,
+          isSuperAdmin: user.role === 'super_admin',
+          limit: 240,
+        })
+      : []
+
+  if (sqlCandidates.length < Math.max(topK * 3, 15)) {
+    const extra = await repo.queryAuthorizedCandidateChunks({
+      maxSecurityLevel: maxEffectiveSecurity,
+      kbIds: effectiveKbIds,
+      allowSharedSpace: effectiveIncludeShared,
+      folderPaths: effectiveFolders,
+      docIds: effectiveDocIds,
+      userDepts,
+      userId: user.id,
+      isSuperAdmin: user.role === 'super_admin',
+      limit: 200,
+    })
+    const seen = new Set(sqlCandidates.map((c) => c.chunk.id))
+    for (const row of extra) {
+      if (!seen.has(row.chunk.id)) {
+        sqlCandidates.push(row)
+        seen.add(row.chunk.id)
+      }
+    }
+  }
+
+  // Step 1C: Exact Chunk-Level ACL Double-Check + Scope Enforcement
   const pool: Array<{
     chunk: KnowledgeChunkRecord
     doc: KnowledgeDocRecord
@@ -434,9 +534,8 @@ export async function hybridSearchAuthorized(params: {
     tokens: string[]
   }> = []
 
-  for (const chunk of allChunks) {
-    const doc = docMap.get(chunk.docId)
-    if (!doc || doc.status !== 'ready') continue
+  for (const { chunk, doc } of sqlCandidates) {
+    if (doc.status !== 'ready') continue
     const evalRes = evaluateAclAccess(
       user,
       chunk.acl,
@@ -445,17 +544,21 @@ export async function hybridSearchAuthorized(params: {
       chunk.chunkMode,
       maxAllowedSecurityLevel,
     )
-    if (!evalRes.allowed) continue // Silent drop — zero existence disclosure
+    if (!evalRes.allowed) continue
 
-    if (hasExplicitScope) {
-      const matchDoc = effectiveDocIds.includes(doc.id)
-      const matchFolder = effectiveFolders.some((fp) => doc.folderPath === fp || doc.folderPath.startsWith(`${fp}/`))
-      const matchKb = Boolean(effectiveKbIds?.includes(chunk.kbId))
-      const matchShared = effectiveIncludeShared && evalRes.isCrossDeptShare
-      if (!matchDoc && !matchFolder && !matchKb && !matchShared) continue
-    } else if (!effectiveIncludeShared && evalRes.isCrossDeptShare) {
+    if (effectiveDocIds.length > 0 && !effectiveDocIds.includes(doc.id)) continue
+    if (
+      effectiveFolders.length > 0 &&
+      !effectiveFolders.some((fp) => doc.folderPath === fp || doc.folderPath.startsWith(`${fp}/`))
+    ) {
       continue
     }
+    if (effectiveKbIds && effectiveKbIds.length > 0) {
+      const inKb = effectiveKbIds.includes(chunk.kbId)
+      const isAllowedShare = effectiveIncludeShared && evalRes.isCrossDeptShare
+      if (!inKb && !isAllowedShare) continue
+    }
+    if (!effectiveIncludeShared && evalRes.isCrossDeptShare) continue
 
     pool.push({
       chunk,
@@ -468,9 +571,10 @@ export async function hybridSearchAuthorized(params: {
   if (pool.length === 0) {
     return {
       hits: [],
-      retrievalEngine: db.hasPgVector ? 'Hybrid(pgvector-HNSW+GIN+RRF)' : 'Hybrid(Vector+FTS5/BM25+RRF)',
+      retrievalEngine: `Hybrid(${indexTagBase}:${embedLabel})`,
       dlpTriggeredCount: 0,
       latencyMs: Date.now() - startedAt,
+      candidatesEvaluated: 0,
     }
   }
 
@@ -504,18 +608,22 @@ export async function hybridSearchAuthorized(params: {
     return score + ftsBonus * 0.5
   })
 
-  // Step 2B: Dense Vector Similarity (pgvector HNSW fast path on PG, exact cosine fallback)
-  const { vectors: qVecs, modelLabel: embedLabel } = await embedTexts([query])
-  const qVec = qVecs[0]
-  const hnswScores = await queryPgVectorHnsw(qVec, Math.max(40, topK * 6))
+  // Step 2B: Dense Vector Similarity with Strict Embedding Space Compatibility Check
   const vecScores = pool.map((p) => {
     const hnsw = hnswScores.get(p.chunk.id)
     if (typeof hnsw === 'number') return hnsw
-    const cVec =
-      p.chunk.embedding && p.chunk.embedding.length === qVec.length
-        ? p.chunk.embedding
-        : localFeatureHashEmbedding(`${p.doc.name} ${p.chunk.content}`, qVec.length)
-    return Math.max(0, cosineSimilarity(qVec, cVec))
+    const sameSpace =
+      p.chunk.embedding &&
+      p.chunk.embedding.length === qVec.length &&
+      (!p.chunk.embeddingModel || p.chunk.embeddingModel === embedLabel)
+    if (sameSpace) {
+      return Math.max(0, cosineSimilarity(qVec, p.chunk.embedding))
+    }
+    if (embedLabel === 'local-hash-256d') {
+      const fallbackVec = localFeatureHashEmbedding(`${p.doc.name} ${p.chunk.content}`, qVec.length)
+      return Math.max(0, cosineSimilarity(qVec, fallbackVec))
+    }
+    return 0
   })
 
   // Step 2C: Reciprocal Rank Fusion (RRF, k=60)
@@ -540,11 +648,12 @@ export async function hybridSearchAuthorized(params: {
     .sort((a, b) => b.rrfScore - a.rrfScore)
     .slice(0, Math.max(topK * 2, 10))
 
-  // Step 3: Live Rerank stage
+  // Step 3: Live Rerank stage (AbortSignal-aware)
   let rerankEngine: string | undefined
   const reranked = await rerankCandidates(
     query,
     ranked.map((r) => ({ idx: r.idx, text: r.item.chunk.content })),
+    signal,
   )
   if (reranked) {
     rerankEngine = reranked.usedModel
@@ -560,7 +669,7 @@ export async function hybridSearchAuthorized(params: {
 
   const topHits = ranked.slice(0, topK)
 
-  // Step 4: ATOMIC Transactional SQL DLP Guards
+  // Step 4: ATOMIC Transactional SQL DLP Guards (Fail-Closed!)
   let dlpTriggeredCount = 0
   const hits: SafeRetrievedChunk[] = []
 
@@ -604,10 +713,11 @@ export async function hybridSearchAuthorized(params: {
             maxCumulativeChars: maxCum,
           })
           if (!atomic.allowed) {
-            snippet =
-              dlp.shareableSummary?.trim() ||
-              `【DLP 累计披露保护触发】您今日对该跨部门受限文档的累计引用已达上限（${maxCum} 字），已自动切换为受控摘要模式。`
-            dlpNotice = '触发累计披露上限保护'
+            snippet = atomic.failedClosed
+              ? '【DLP 安全保护】当前无法校验累计披露额度，按故障关闭策略暂停返回跨部门原文。'
+              : dlp.shareableSummary?.trim() ||
+                `【DLP 累计披露保护触发】您今日对该跨部门受限文档的累计引用已达上限（${maxCum} 字），已自动切换为受控摘要模式。`
+            dlpNotice = atomic.failedClosed ? 'DLP 故障关闭保护' : '触发累计披露上限保护'
             dlpTriggeredCount++
           }
         }
@@ -631,14 +741,42 @@ export async function hybridSearchAuthorized(params: {
     })
   }
 
-  const indexTag = db.hasPgVector ? 'pgvector-HNSW' : db.hasSqliteFts5 ? 'FTS5+Vector' : 'Vector+BM25'
   return {
     hits,
-    retrievalEngine: `Hybrid(${indexTag}:${embedLabel}+RRF)`,
+    retrievalEngine: `Hybrid(${indexTagBase}:${embedLabel}+RRF)`,
     rerankEngine,
     dlpTriggeredCount,
     latencyMs: Date.now() - startedAt,
+    candidatesEvaluated: pool.length,
   }
+}
+
+/** Selects only the most relevant, deduplicated, authorized long-term memories for the current query */
+export function selectRelevantMemories(
+  injectable: EvaluatedMemoryItem[],
+  query: string,
+  maxItems = 8,
+): EvaluatedMemoryItem[] {
+  if (!injectable.length) return []
+  const qTokens = new Set(tokenizeForBm25(query))
+  const seenContent = new Set<string>()
+  const scored: Array<{ item: EvaluatedMemoryItem; score: number }> = []
+
+  for (const m of injectable) {
+    const norm = m.content.replace(/\s+/g, ' ').trim().toLowerCase()
+    if (!norm || seenContent.has(norm)) continue
+    seenContent.add(norm)
+    let score = m.category === 'preference' ? 1.5 : 0.2
+    const mTokens = tokenizeForBm25(m.content)
+    for (const t of mTokens) {
+      if (qTokens.has(t)) score += 2
+    }
+    if (m.category === 'preference' || score >= 2 || qTokens.size === 0) {
+      scored.push({ item: m, score })
+    }
+  }
+  scored.sort((a, b) => b.score - a.score)
+  return scored.slice(0, maxItems).map((s) => s.item)
 }
 
 // ==================== Read-Time Memory Provenance & Revocation Guard ====================
