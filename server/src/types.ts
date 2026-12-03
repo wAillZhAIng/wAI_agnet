@@ -452,6 +452,16 @@ export interface StorageBackendRecord {
   isDefault: boolean
 }
 
+export interface KnowledgeBaseRecord {
+  id: string
+  name: string
+  type: string
+  desc: string
+  ownerDeptId?: string
+  createdBy?: string
+  createdAt?: string
+}
+
 export interface MemoryItem {
   id: string
   ownerUserId: string

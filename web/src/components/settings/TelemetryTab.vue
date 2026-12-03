@@ -2,23 +2,23 @@
   <div class="space-y-5 text-xs">
     <!-- Top Telemetry Summary (Super Admin Only) -->
     <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 class="text-base font-semibold">系统监控、性能遥测与检索评测（仅管理员）</h2>
-          <p class="text-slate-500 mt-0.5">
-            实时观测真实 TTFT、推理引擎上报的 Prompt Cache 命中率、数据库索引能力、熔断器与并发治理状态
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="min-w-0 flex-1">
+          <h2 class="text-base font-semibold">系统监控、性能遥测与检索评测</h2>
+          <p class="text-slate-500 mt-0.5 leading-relaxed">
+            实时观测 TTFT、推理引擎 Prompt Cache 命中率、数据库索引能力、熔断器与并发治理状态。
           </p>
         </div>
         <button
           @click="loadTelemetry"
           :disabled="loading"
-          class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-indigo-500 font-medium"
+          class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-indigo-500 font-medium whitespace-nowrap flex-shrink-0"
         >
           {{ loading ? '刷新中...' : '刷新遥测' }}
         </button>
       </div>
 
-      <div v-if="telemetry" class="grid sm:grid-cols-4 gap-3">
+      <div v-if="telemetry" class="grid sm:grid-cols-2 xl:grid-cols-4 gap-3">
         <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-800">
           <div class="text-slate-400">TTFT P50 / P95</div>
           <div class="text-lg font-semibold mt-1 font-mono">
@@ -96,17 +96,17 @@
     <div class="grid md:grid-cols-2 gap-5">
       <!-- Quality Eval -->
       <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-        <div class="flex items-center justify-between">
-          <div class="font-semibold text-sm">RAG 检索质量评估（Recall@K / MRR / NDCG）</div>
+        <div class="flex items-center justify-between gap-2">
+          <div class="font-semibold text-sm">RAG 检索质量评估</div>
           <button
             @click="runEval"
             :disabled="evalLoading"
-            class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 disabled:opacity-50"
+            class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 disabled:opacity-50 whitespace-nowrap flex-shrink-0"
           >
             {{ evalLoading ? '评测中...' : '运行评测' }}
           </button>
         </div>
-        <p class="text-slate-500">基于当前已授权文档自动构造评测样本或按需执行，统计真实检索召回质量。</p>
+        <p class="text-slate-500">基于当前已授权文档统计 Recall@K / MRR / NDCG 真实检索召回质量。</p>
         <div v-if="evalResult" class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 space-y-1.5 font-mono">
           <div>Recall@{{ evalResult.topK }}: <strong>{{ (evalResult.recallAtK * 100).toFixed(1) }}%</strong></div>
           <div>MRR: <strong>{{ evalResult.mrr.toFixed(3) }}</strong></div>
@@ -117,14 +117,14 @@
 
       <!-- Load Benchmark -->
       <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-        <div class="flex items-center justify-between">
+        <div class="flex items-center justify-between gap-2">
           <div class="font-semibold text-sm">RAG 并发性能压测</div>
           <button
             @click="runBench"
             :disabled="benchLoading"
-            class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 disabled:opacity-50"
+            class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 disabled:opacity-50 whitespace-nowrap flex-shrink-0"
           >
-            {{ benchLoading ? '压测中...' : '启动压测 (8并发×32次)' }}
+            {{ benchLoading ? '压测中...' : '启动压测 (8×32)' }}
           </button>
         </div>
         <p class="text-slate-500">实测混合检索（全文索引 + 向量 + ACL 硬过滤 + 事务 DLP）并发吞吐与尾延迟。</p>

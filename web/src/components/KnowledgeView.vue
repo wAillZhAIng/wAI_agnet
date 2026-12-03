@@ -25,10 +25,12 @@
 
       <div class="flex items-center gap-2">
         <button
-          @click="openParserSettings"
-          class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs hover:border-indigo-500"
+          v-if="canCreateKb"
+          @click="openCreateKbModal"
+          class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium hover:border-indigo-500 flex items-center gap-1.5"
         >
-          解析与云端连接
+          <Plus class="w-3.5 h-3.5" />
+          <span>新增知识库</span>
         </button>
         <button
           v-if="store.effectiveUser?.role !== 'viewer'"
@@ -53,21 +55,34 @@
           <div class="font-semibold text-sm">全部已授权文档</div>
           <div class="text-slate-500 mt-1">当前视角可见 {{ store.documents.length }} 篇</div>
         </button>
-        <button
+        <div
           v-for="kb in store.kbs"
           :key="kb.id"
           @click="selectedKbId = kb.id"
-          class="text-left p-3.5 rounded-xl border bg-white dark:bg-slate-900 transition-all"
+          role="button"
+          tabindex="0"
+          class="text-left p-3.5 rounded-xl border bg-white dark:bg-slate-900 transition-all cursor-pointer group relative"
           :class="selectedKbId === kb.id ? 'border-indigo-500 ring-1 ring-indigo-500' : 'border-slate-200 dark:border-slate-800 hover:border-indigo-400'"
         >
           <div class="flex items-center justify-between gap-2">
             <span class="font-semibold text-sm truncate">{{ kb.name }}</span>
-            <span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 text-[11px]">
-              {{ kb.type }}
-            </span>
+            <div class="flex items-center gap-1.5 flex-shrink-0">
+              <span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 text-[11px]">
+                {{ kb.type }}
+              </span>
+              <button
+                v-if="canDeleteKb && store.kbs.length > 1"
+                type="button"
+                @click.stop="openDeleteKbModal(kb)"
+                class="p-0.5 rounded text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors"
+                title="删除知识库（仅 L4 系统管理员）"
+              >
+                <Trash2 class="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
           <div class="text-slate-500 mt-1 truncate">{{ kb.desc }}</div>
-        </button>
+        </div>
       </div>
 
       <!-- Authorized Documents Table -->
@@ -77,7 +92,6 @@
             <span class="text-sm font-semibold">文档与切片 ACL 列表</span>
             <span class="text-slate-500">当前身份：{{ store.deptName(store.effectiveUser?.primaryDeptId || '') }} · L{{ store.effectiveUser?.clearanceLevel }}</span>
           </div>
-          <span class="text-slate-400">仅展示您有权访问的文档（零存在性泄露）</span>
         </div>
 
         <div class="overflow-x-auto">
@@ -313,36 +327,219 @@
           <!-- Origin Toggle -->
           <div class="flex gap-3">
             <button
-              @click="importForm.origin = 'local'"
-              class="flex-1 py-2 rounded-lg border font-medium"
-              :class="importForm.origin === 'local' ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300' : 'border-slate-200 dark:border-slate-700'"
+              type="button"
+              @click="switchOrigin('local')"
+              class="flex-1 py-2 rounded-lg border font-medium transition-colors"
+              :class="importForm.origin === 'local' ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300' : 'border-slate-200 dark:border-slate-700 hover:border-slate-400'"
             >
-              📄 本地文件上传
+              📂 本地文件 / 文件夹上传
             </button>
             <button
-              @click="importForm.origin = 'cloud'"
-              class="flex-1 py-2 rounded-lg border font-medium"
-              :class="importForm.origin === 'cloud' ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300' : 'border-slate-200 dark:border-slate-700'"
+              type="button"
+              @click="switchOrigin('cloud')"
+              class="flex-1 py-2 rounded-lg border font-medium transition-colors"
+              :class="importForm.origin === 'cloud' ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300' : 'border-slate-200 dark:border-slate-700 hover:border-slate-400'"
             >
-              ☁ 云端文档同步
+              ☁ 云端文档同步（批量链接解析）
             </button>
           </div>
 
-          <div class="grid sm:grid-cols-3 gap-3">
-            <div class="space-y-1">
-              <label class="font-medium">文档名称 / 文件名</label>
-              <input v-model="importForm.name" placeholder="例如：Q4 研发架构评审.pdf" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-            </div>
-            <div class="space-y-1">
+          <!-- Knowledge Base Target -->
+          <div class="space-y-1">
+            <div class="flex items-center justify-between">
               <label class="font-medium">归属知识库</label>
-              <select v-model="importForm.kbId" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                <option v-for="kb in store.kbs" :key="kb.id" :value="kb.id">{{ kb.name }}</option>
-              </select>
+              <button
+                v-if="canCreateKb"
+                type="button"
+                @click="openCreateKbModal"
+                class="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+              >
+                + 新增归属知识库
+              </button>
             </div>
-            <div class="space-y-1">
-              <label class="font-medium">文件夹路径（可选，便于对话 @ 按文件夹检索）</label>
-              <input v-model="importForm.folderPath" placeholder="例如：/架构评审" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono" />
+            <select v-model="importForm.kbId" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+              <option v-for="kb in store.kbs" :key="kb.id" :value="kb.id">{{ kb.name }}</option>
+            </select>
+          </div>
+
+          <!-- ==================== LOCAL: FOLDER / MULTI-FILE PICKER ==================== -->
+          <div v-if="importForm.origin === 'local'" class="space-y-3">
+            <!-- Hidden native inputs: 1) folder picker, 2) multi-file picker -->
+            <input
+              ref="folderInputRef"
+              type="file"
+              webkitdirectory
+              directory
+              multiple
+              class="hidden"
+              @change="onFolderPicked"
+            />
+            <input
+              ref="filesInputRef"
+              type="file"
+              multiple
+              accept=".pdf,.docx,.xlsx,.pptx,.md,.txt,.csv,.json"
+              class="hidden"
+              @change="onFilesPicked"
+            />
+
+            <div
+              @dragover.prevent="isDragOver = true"
+              @dragleave.prevent="isDragOver = false"
+              @drop.prevent="onDropFiles"
+              class="p-4 rounded-xl border-2 border-dashed transition-colors space-y-3"
+              :class="
+                isDragOver
+                  ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/30'
+                  : 'border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/30'
+              "
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="font-semibold text-slate-800 dark:text-slate-100">从本地电脑选择文件夹或批量文档</div>
+                  <p class="text-[11px] text-slate-500 mt-0.5">
+                    选择文件夹会自动保留子目录层级（便于对话 @ 按文件夹检索）；也可多次追加任意文件夹中的文档。支持 PDF / DOCX / XLSX / PPTX / MD / TXT / CSV / JSON。
+                  </p>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap gap-2.5">
+                <button
+                  type="button"
+                  @click="triggerFolderPicker"
+                  class="px-3.5 py-2 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 flex items-center gap-1.5 shadow-sm"
+                >
+                  <FolderOpen class="w-3.5 h-3.5" />
+                  <span>选择文件夹</span>
+                </button>
+                <button
+                  type="button"
+                  @click="triggerFilesPicker"
+                  class="px-3.5 py-2 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 font-medium hover:bg-indigo-50 dark:hover:bg-indigo-950/40 flex items-center gap-1.5"
+                >
+                  <FileUp class="w-3.5 h-3.5" />
+                  <span>批量选择文件</span>
+                </button>
+                <button
+                  v-if="selectedLocalFiles.length"
+                  type="button"
+                  @click="clearLocalFiles"
+                  class="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 hover:border-rose-300 ml-auto"
+                >
+                  清空已选 ({{ selectedLocalFiles.length }})
+                </button>
+              </div>
+
+              <!-- Selected Files Queue -->
+              <div v-if="selectedLocalFiles.length" class="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden">
+                <div class="px-3 py-1.5 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-500">
+                  <span>已选 {{ selectedLocalFiles.length }} 份文档（共 {{ formatBytes(totalSelectedBytes) }}）</span>
+                  <span v-if="skippedPickedCount > 0" class="text-amber-600 dark:text-amber-400">
+                    已自动忽略 {{ skippedPickedCount }} 个非文档/系统隐藏文件
+                  </span>
+                </div>
+                <div class="max-h-40 overflow-y-auto subtle-scroll divide-y divide-slate-100 dark:divide-slate-800">
+                  <div
+                    v-for="(item, idx) in selectedLocalFiles"
+                    :key="item.key"
+                    class="px-3 py-2 flex items-center justify-between gap-2 hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-1.5">
+                        <span class="font-medium text-slate-800 dark:text-slate-100 truncate">{{ item.file.name }}</span>
+                        <span class="text-[10px] text-slate-400 flex-shrink-0">{{ formatBytes(item.file.size) }}</span>
+                      </div>
+                      <div v-if="item.folderPreview" class="text-[11px] font-mono text-indigo-600/80 dark:text-indigo-400/80 truncate">
+                        📁 {{ item.folderPreview }}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      @click="removeLocalFile(idx)"
+                      class="p-1 text-slate-400 hover:text-rose-500 flex-shrink-0"
+                      title="移除此文件"
+                    >
+                      <X class="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
+
+            <!-- Optional collapsible manual text entry fallback -->
+            <details class="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-800/20 px-3.5 py-2.5">
+              <summary class="cursor-pointer font-medium text-slate-600 dark:text-slate-300 select-none">
+                或手动输入单篇纯文本入库（可选，便于快速测试 ACL 切片）
+              </summary>
+              <div class="mt-3 space-y-2.5">
+                <input
+                  v-model="importForm.name"
+                  placeholder="文档名称，例如：Q4 研发架构评审.md"
+                  class="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                />
+                <textarea
+                  v-model="importForm.sampleContent"
+                  rows="3"
+                  placeholder="粘贴一段正文文本（未选择本地文件时生效）..."
+                  class="w-full p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            </details>
+          </div>
+
+          <!-- ==================== CLOUD: UNLIMITED DOCUMENT URL BATCH PARSE ==================== -->
+          <div v-else class="space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <label class="font-semibold text-slate-800 dark:text-slate-100">云端文档链接（支持点击「+」无上限添加，批量解析入库）</label>
+                <p class="text-[11px] text-slate-500 mt-0.5">
+                  支持网页文档、Markdown 原始链接、在线 PDF / DOCX / XLSX / PPTX 链接；在输入框粘贴多行链接会自动拆分为多条。
+                </p>
+              </div>
+              <button
+                type="button"
+                @click="addCloudUrlRow()"
+                class="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 flex items-center gap-1 flex-shrink-0"
+                title="增加一条文档链接"
+              >
+                <Plus class="w-3.5 h-3.5" />
+                <span>添加链接</span>
+              </button>
+            </div>
+
+            <div class="space-y-2 max-h-52 overflow-y-auto subtle-scroll pr-1">
+              <div
+                v-for="(_, idx) in cloudUrls"
+                :key="idx"
+                class="flex items-center gap-2"
+              >
+                <span class="w-7 text-center font-mono text-[11px] text-slate-400 flex-shrink-0">#{{ idx + 1 }}</span>
+                <input
+                  v-model="cloudUrls[idx]"
+                  type="url"
+                  placeholder="https://example.com/docs/guide.md 或在线文档链接"
+                  @paste="onPasteCloudUrl($event, idx)"
+                  class="flex-1 px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono focus:outline-none focus:border-indigo-500"
+                />
+                <button
+                  type="button"
+                  @click="removeCloudUrlRow(idx)"
+                  class="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-500 hover:border-rose-300 flex-shrink-0"
+                  :title="cloudUrls.length > 1 ? '删除此链接' : '清空'"
+                >
+                  <X class="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              @click="addCloudUrlRow()"
+              class="w-full py-2 rounded-lg border border-dashed border-indigo-300 dark:border-indigo-800 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50/60 dark:hover:bg-indigo-950/30 font-medium flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <Plus class="w-3.5 h-3.5" />
+              <span>继续添加文档链接（当前已填 {{ validCloudUrlCount }} 条，无上限）</span>
+            </button>
           </div>
 
           <!-- CRITICAL REQUIREMENT #1: Standard Chunk vs ACL Chunk Selector with Clear Explanations -->
@@ -392,8 +589,15 @@
           <!-- ACL Options when ACL Chunk is chosen -->
           <div v-if="importForm.chunkMode === 'acl'" class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 grid sm:grid-cols-3 gap-3">
             <div class="space-y-1">
-              <label class="font-medium">归属部门</label>
-              <select v-model="importForm.ownerDeptId" class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+              <label class="font-medium">
+                归属部门
+                <span v-if="!store.isSuperAdmin" class="text-[10px] text-slate-400 font-normal">（自动绑定本部门）</span>
+              </label>
+              <select
+                v-model="importForm.ownerDeptId"
+                :disabled="!store.isSuperAdmin"
+                class="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 disabled:opacity-60"
+              >
                 <option v-for="d in store.departments" :key="d.id" :value="d.id">{{ d.name }}</option>
               </select>
             </div>
@@ -416,21 +620,47 @@
             </div>
           </div>
 
-          <div class="space-y-1">
-            <label class="font-medium">文档正文片段（用于生成真实切片便于即时测试 ACL 检索）</label>
-            <textarea
-              v-model="importForm.sampleContent"
-              rows="3"
-              placeholder="粘贴一段测试文本（可用空行分隔成多个切片），入库后即可在对话中立即测试不同部门账号的检索权限..."
-              class="w-full p-3 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:border-indigo-500"
-            />
+          <!-- Batch Import Result Report (shown when any item fails or is skipped) -->
+          <div v-if="batchReport.length" class="rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50/50 dark:bg-amber-950/20 p-3 space-y-1.5">
+            <div class="flex items-center justify-between font-semibold text-amber-800 dark:text-amber-300">
+              <span>批量解析结果明细</span>
+              <button type="button" @click="batchReport = []" class="text-[11px] font-normal underline">收起</button>
+            </div>
+            <div class="max-h-32 overflow-y-auto subtle-scroll space-y-1">
+              <div v-for="(r, i) in batchReport" :key="i" class="flex items-start justify-between gap-2 text-[11px]">
+                <span class="truncate font-mono text-slate-700 dark:text-slate-300">{{ r.label }}</span>
+                <span
+                  class="flex-shrink-0"
+                  :class="
+                    r.status === 'queued' || r.status === 'deduplicated'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : r.status === 'skipped'
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                  "
+                >
+                  {{ r.message }}
+                </span>
+              </div>
+            </div>
           </div>
         </div>
 
         <div class="px-5 py-3 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2 bg-slate-50/60 dark:bg-slate-800/40 text-xs">
-          <button @click="importOpen = false" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700">取消</button>
-          <button @click="submitImport" class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500">
-            按「{{ importForm.chunkMode === 'acl' ? 'ACL Chunk' : '普通 Chunk' }}」解析入库
+          <button type="button" @click="importOpen = false" :disabled="importing" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-50">取消</button>
+          <button
+            type="button"
+            @click="submitImport"
+            :disabled="importing"
+            class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 disabled:opacity-50"
+          >
+            <template v-if="importing">正在批量解析入库...</template>
+            <template v-else-if="importForm.origin === 'local'">
+              {{ selectedLocalFiles.length ? `批量解析入库（${selectedLocalFiles.length} 个文件）` : `按「${importForm.chunkMode === 'acl' ? 'ACL Chunk' : '普通 Chunk'}」解析入库` }}
+            </template>
+            <template v-else>
+              批量解析云端链接{{ validCloudUrlCount ? `（${validCloudUrlCount} 条）` : '' }}
+            </template>
           </button>
         </div>
       </div>
@@ -591,27 +821,218 @@
         </div>
       </div>
     </div>
+
+    <!-- ==================== MODAL: CREATE KNOWLEDGE BASE (L3 & L4) ==================== -->
+    <div v-if="createKbOpen" class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full shadow-2xl overflow-hidden text-xs">
+        <div class="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <div>
+            <h3 class="text-sm font-semibold">新增归属知识库</h3>
+            <p class="text-[11px] text-slate-500 mt-0.5">创建后可在文档上传、对话 @ 范围与智能体配置中直接选择</p>
+          </div>
+          <button type="button" @click="createKbOpen = false" class="p-1 text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+        </div>
+
+        <div class="p-5 space-y-3.5">
+          <div class="space-y-1">
+            <label class="font-medium">知识库名称</label>
+            <input
+              v-model="kbDraft.name"
+              placeholder="例如：产品需求与竞品库"
+              class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:border-indigo-500"
+            />
+          </div>
+          <div class="space-y-1">
+            <label class="font-medium">知识库类型</label>
+            <select v-model="kbDraft.type" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+              <option value="文档库">文档库</option>
+              <option value="Wiki">Wiki</option>
+              <option value="FAQ">FAQ</option>
+            </select>
+          </div>
+          <div class="space-y-1">
+            <label class="font-medium">简介说明（可选）</label>
+            <textarea
+              v-model="kbDraft.desc"
+              rows="2"
+              placeholder="简要描述该知识库存放的内容范围..."
+              class="w-full p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:border-indigo-500"
+            />
+          </div>
+        </div>
+
+        <div class="px-5 py-3 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2 bg-slate-50/60 dark:bg-slate-800/40">
+          <button type="button" @click="createKbOpen = false" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700">取消</button>
+          <button
+            type="button"
+            @click="submitCreateKb"
+            :disabled="kbSubmitting"
+            class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 disabled:opacity-50"
+          >
+            {{ kbSubmitting ? '创建中...' : '创建知识库' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: DELETE KNOWLEDGE BASE CONFIRM (L4 ONLY) ==================== -->
+    <div v-if="deletingKb" class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full shadow-2xl overflow-hidden text-xs">
+        <div class="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-rose-600 dark:text-rose-400">确认删除知识库</h3>
+          <button type="button" @click="deletingKb = null" class="p-1 text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+        </div>
+        <div class="p-5 space-y-3">
+          <p class="text-slate-700 dark:text-slate-300 leading-relaxed">
+            确定要删除知识库「<strong>{{ deletingKb.name }}</strong>」吗？此操作不可撤销。
+          </p>
+          <div
+            v-if="deletingKbDocCount > 0"
+            class="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 space-y-2"
+          >
+            <div>当前该知识库下包含 <strong>{{ deletingKbDocCount }}</strong> 篇文档。</div>
+            <label class="flex items-center gap-2 cursor-pointer font-medium">
+              <input type="checkbox" v-model="deleteKbWithDocs" class="accent-rose-600" />
+              <span>同时删除该知识库下的所有文档与向量切片</span>
+            </label>
+          </div>
+        </div>
+        <div class="px-5 py-3 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2 bg-slate-50/60 dark:bg-slate-800/40">
+          <button type="button" @click="deletingKb = null" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700">取消</button>
+          <button
+            type="button"
+            @click="confirmDeleteKb"
+            :disabled="kbSubmitting || (deletingKbDocCount > 0 && !deleteKbWithDocs)"
+            class="px-4 py-1.5 rounded-lg bg-rose-600 text-white font-medium hover:bg-rose-500 disabled:opacity-50"
+          >
+            {{ kbSubmitting ? '删除中...' : '确认删除' }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
-import { FolderLock, Plus, Share2, X } from 'lucide-vue-next'
+import { FileUp, FolderLock, FolderOpen, Plus, Share2, Trash2, X } from 'lucide-vue-next'
 import {
   waiApi,
   type ChunkMode,
   type ClearanceLevel,
   type DocVisibility,
+  type KnowledgeBaseRecord,
   type KnowledgeDocument,
   type SharedPermissionLevel,
 } from '@/api/wai'
 import { useWaiStore } from '@/stores/wai'
 
+const SUPPORTED_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.pptx', '.md', '.txt', '.csv', '.json'])
+
+interface PickedLocalFile {
+  key: string
+  file: File
+  relativePath: string
+  folderPreview: string
+}
+
+interface BatchReportItem {
+  label: string
+  status: 'queued' | 'deduplicated' | 'skipped' | 'error'
+  message: string
+}
+
 const store = useWaiStore()
 const mainTab = ref<'dept' | 'shared'>('dept')
 const selectedKbId = ref('')
 const importOpen = ref(false)
+const importing = ref(false)
+const isDragOver = ref(false)
 const aclDoc = ref<KnowledgeDocument | null>(null)
+const createKbOpen = ref(false)
+const kbSubmitting = ref(false)
+const deletingKb = ref<KnowledgeBaseRecord | null>(null)
+const deleteKbWithDocs = ref(false)
+
+const kbDraft = reactive({
+  name: '',
+  type: '文档库',
+  desc: '',
+})
+
+const canCreateKb = computed(() => {
+  const role = store.effectiveUser?.role
+  return role === 'dept_admin' || role === 'super_admin'
+})
+
+const canDeleteKb = computed(() => store.effectiveUser?.role === 'super_admin')
+
+const deletingKbDocCount = computed(() => {
+  if (!deletingKb.value) return 0
+  return store.documents.filter((d) => d.kbId === deletingKb.value!.id).length
+})
+
+const folderInputRef = ref<HTMLInputElement | null>(null)
+const filesInputRef = ref<HTMLInputElement | null>(null)
+const selectedLocalFiles = ref<PickedLocalFile[]>([])
+const skippedPickedCount = ref(0)
+const cloudUrls = ref<string[]>([''])
+const batchReport = ref<BatchReportItem[]>([])
+
+function openCreateKbModal() {
+  kbDraft.name = ''
+  kbDraft.type = '文档库'
+  kbDraft.desc = ''
+  createKbOpen.value = true
+}
+
+async function submitCreateKb() {
+  if (!kbDraft.name.trim()) {
+    store.showToast('请输入知识库名称')
+    return
+  }
+  kbSubmitting.value = true
+  try {
+    const res = await waiApi.createKb({
+      name: kbDraft.name.trim(),
+      type: kbDraft.type,
+      desc: kbDraft.desc.trim(),
+    })
+    createKbOpen.value = false
+    await store.refreshAuthorizedData()
+    importForm.kbId = res.kb.id
+    store.showToast(`已新增归属知识库「${res.kb.name}」`)
+  } catch (err: any) {
+    store.showToast(err?.message || '新增知识库失败')
+  } finally {
+    kbSubmitting.value = false
+  }
+}
+
+function openDeleteKbModal(kb: KnowledgeBaseRecord) {
+  deletingKb.value = kb
+  deleteKbWithDocs.value = false
+}
+
+async function confirmDeleteKb() {
+  if (!deletingKb.value) return
+  kbSubmitting.value = true
+  try {
+    const target = deletingKb.value
+    await waiApi.deleteKb(target.id, deleteKbWithDocs.value)
+    if (selectedKbId.value === target.id) selectedKbId.value = ''
+    deletingKb.value = null
+    await store.refreshAuthorizedData()
+    if (importForm.kbId === target.id && store.kbs.length) {
+      importForm.kbId = store.kbs[0].id
+    }
+    store.showToast(`已删除知识库「${target.name}」`)
+  } catch (err: any) {
+    store.showToast(err?.message || '删除知识库失败')
+  } finally {
+    kbSubmitting.value = false
+  }
+}
 
 const filteredDocs = computed(() =>
   selectedKbId.value ? store.documents.filter((d) => d.kbId === selectedKbId.value) : store.documents,
@@ -621,11 +1042,18 @@ const otherDepartments = computed(() =>
   store.departments.filter((d) => d.id !== aclDoc.value?.ownerDeptId),
 )
 
+const totalSelectedBytes = computed(() =>
+  selectedLocalFiles.value.reduce((acc, x) => acc + x.file.size, 0),
+)
+
+const validCloudUrlCount = computed(() =>
+  cloudUrls.value.map((u) => u.trim()).filter(Boolean).length,
+)
+
 const importForm = reactive({
   origin: 'local' as 'local' | 'cloud',
   name: '',
   kbId: 'kb-1',
-  folderPath: '/',
   chunkMode: 'acl' as ChunkMode,
   ownerDeptId: 'dept-rd',
   securityLevel: 2 as ClearanceLevel,
@@ -662,31 +1090,257 @@ function sharePermLabel(p: SharedPermissionLevel) {
   return '可阅读与下载'
 }
 
-function openParserSettings() {
-  store.settingsTab = 'parser'
-  store.currentView = 'settings'
-}
-
 function openImportModal(origin: 'local' | 'cloud') {
   importForm.origin = origin
   importForm.ownerDeptId = store.effectiveUser?.primaryDeptId || 'dept-rd'
+  batchReport.value = []
+  if (!cloudUrls.value.length) cloudUrls.value = ['']
   importOpen.value = true
 }
 
-async function submitImport() {
-  if (!importForm.name.trim()) {
-    store.showToast('请输入文档名称')
+function switchOrigin(origin: 'local' | 'cloud') {
+  importForm.origin = origin
+  batchReport.value = []
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function getFileExt(name: string): string {
+  const idx = name.lastIndexOf('.')
+  return idx >= 0 ? name.slice(idx).toLowerCase() : ''
+}
+
+function triggerFolderPicker() {
+  folderInputRef.value?.click()
+}
+
+function triggerFilesPicker() {
+  filesInputRef.value?.click()
+}
+
+function appendPickedFiles(fileList: FileList | File[]) {
+  const existingKeys = new Set(selectedLocalFiles.value.map((x) => x.key))
+  let newlySkipped = 0
+  let newlyAdded = 0
+
+  for (const file of Array.from(fileList)) {
+    const rel = ((file as any).webkitRelativePath || '').replace(/\\/g, '/').trim()
+    const baseName = file.name
+    const ext = getFileExt(baseName)
+    if (baseName.startsWith('.') || baseName === 'Thumbs.db' || baseName === 'desktop.ini' || !SUPPORTED_EXTS.has(ext)) {
+      newlySkipped++
+      continue
+    }
+    const key = `${rel || baseName}::${file.size}::${file.lastModified}`
+    if (existingKeys.has(key)) continue
+    existingKeys.add(key)
+
+    let folderPreview = ''
+    if (rel && rel.includes('/')) {
+      const dir = rel.slice(0, rel.lastIndexOf('/'))
+      folderPreview = dir ? `/${dir}` : ''
+    }
+    selectedLocalFiles.value.push({
+      key,
+      file,
+      relativePath: rel,
+      folderPreview,
+    })
+    newlyAdded++
+  }
+
+  skippedPickedCount.value += newlySkipped
+  if (newlyAdded > 0) {
+    store.showToast(
+      newlySkipped > 0
+        ? `已添加 ${newlyAdded} 份支持文档（自动过滤 ${newlySkipped} 个非文档/系统文件）`
+        : `已添加 ${newlyAdded} 份本地文档`,
+    )
+  } else if (newlySkipped > 0) {
+    store.showToast(`所选内容中没有支持的文档格式（已忽略 ${newlySkipped} 个文件）`)
+  }
+}
+
+function onFolderPicked(e: Event) {
+  const input = e.target as HTMLInputElement
+  if (input.files?.length) appendPickedFiles(input.files)
+  input.value = ''
+}
+
+function onFilesPicked(e: Event) {
+  const input = e.target as HTMLInputElement
+  if (input.files?.length) appendPickedFiles(input.files)
+  input.value = ''
+}
+
+function onDropFiles(e: DragEvent) {
+  isDragOver.value = false
+  if (e.dataTransfer?.files?.length) {
+    appendPickedFiles(e.dataTransfer.files)
+  }
+}
+
+function removeLocalFile(idx: number) {
+  selectedLocalFiles.value.splice(idx, 1)
+}
+
+function clearLocalFiles() {
+  selectedLocalFiles.value = []
+  skippedPickedCount.value = 0
+}
+
+function addCloudUrlRow(initial = '') {
+  cloudUrls.value.push(initial)
+}
+
+function removeCloudUrlRow(idx: number) {
+  if (cloudUrls.value.length <= 1) {
+    cloudUrls.value[0] = ''
     return
   }
+  cloudUrls.value.splice(idx, 1)
+}
+
+function onPasteCloudUrl(e: ClipboardEvent, idx: number) {
+  const text = e.clipboardData?.getData('text') || ''
+  const lines = text
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (lines.length <= 1) return
+  e.preventDefault()
+  cloudUrls.value.splice(idx, 1, ...lines)
+}
+
+async function submitImport() {
+  if (importing.value) return
+  batchReport.value = []
+
+  // ==================== CLOUD: UNLIMITED URL BATCH IMPORT ====================
+  if (importForm.origin === 'cloud') {
+    const urls = cloudUrls.value.map((u) => u.trim()).filter(Boolean)
+    if (!urls.length) {
+      store.showToast('请至少填写一个云端文档链接')
+      return
+    }
+    importing.value = true
+    try {
+      const res = await waiApi.importDocumentUrls({
+        urls,
+        kbId: importForm.kbId,
+        chunkMode: importForm.chunkMode,
+        ownerDeptId: importForm.ownerDeptId,
+        securityLevel: importForm.securityLevel,
+        visibility: importForm.visibility,
+      })
+      const { queued, deduplicated, failed } = res.summary
+      await store.refreshAuthorizedData()
+      window.setTimeout(() => void store.refreshAuthorizedData(), 1200)
+
+      if (failed > 0) {
+        batchReport.value = res.results.map((r) => ({
+          label: r.title ? `${r.title} (${r.url})` : r.url,
+          status: r.status,
+          message:
+            r.status === 'queued'
+              ? '已入队解析'
+              : r.status === 'deduplicated'
+                ? '已存在（自动去重）'
+                : r.reason || '解析失败',
+        }))
+        store.showToast(`云端批量解析完成：成功入队 ${queued}，去重 ${deduplicated}，失败 ${failed}`)
+      } else {
+        importOpen.value = false
+        cloudUrls.value = ['']
+        store.showToast(`已将 ${queued} 篇云端文档推入异步向量化队列${deduplicated ? `（另有 ${deduplicated} 篇已幂等去重）` : ''}`)
+      }
+    } catch (err: any) {
+      store.showToast(err?.message || '云端链接批量解析失败')
+    } finally {
+      importing.value = false
+    }
+    return
+  }
+
+  // ==================== LOCAL: FOLDER / MULTI-FILE BATCH UPLOAD ====================
+  if (selectedLocalFiles.value.length > 0) {
+    importing.value = true
+    try {
+      const CHUNK_SIZE = 50
+      let totalQueued = 0
+      let totalDedup = 0
+      let totalSkipped = 0
+      let totalFailed = 0
+      const allResults: BatchReportItem[] = []
+
+      for (let offset = 0; offset < selectedLocalFiles.value.length; offset += CHUNK_SIZE) {
+        const slice = selectedLocalFiles.value.slice(offset, offset + CHUNK_SIZE)
+        const res = await waiApi.uploadDocumentsBatch({
+          files: slice.map((x) => ({ file: x.file, relativePath: x.relativePath })),
+          kbId: importForm.kbId,
+          chunkMode: importForm.chunkMode,
+          ownerDeptId: importForm.ownerDeptId,
+          securityLevel: importForm.securityLevel,
+          visibility: importForm.visibility,
+        })
+        totalQueued += res.summary.queued
+        totalDedup += res.summary.deduplicated
+        totalSkipped += res.summary.skipped
+        totalFailed += res.summary.failed
+        for (const r of res.results) {
+          allResults.push({
+            label: r.folderPath ? `${r.folderPath}/${r.filename}` : r.filename,
+            status: r.status,
+            message:
+              r.status === 'queued'
+                ? '已入队解析'
+                : r.status === 'deduplicated'
+                  ? '已存在（自动去重）'
+                  : r.reason || (r.status === 'skipped' ? '已跳过' : '解析失败'),
+          })
+        }
+      }
+
+      await store.refreshAuthorizedData()
+      window.setTimeout(() => void store.refreshAuthorizedData(), 1200)
+
+      if (totalFailed > 0 || totalSkipped > 0) {
+        batchReport.value = allResults
+        store.showToast(`批量上传完成：入队 ${totalQueued}，去重 ${totalDedup}，跳过 ${totalSkipped}，失败 ${totalFailed}`)
+      } else {
+        importOpen.value = false
+        clearLocalFiles()
+        store.showToast(
+          `已将 ${totalQueued} 份本地文档推入异步向量化队列${totalDedup ? `（另有 ${totalDedup} 份已幂等去重）` : ''}`,
+        )
+      }
+    } catch (err: any) {
+      store.showToast(err?.message || '批量上传失败')
+    } finally {
+      importing.value = false
+    }
+    return
+  }
+
+  // ==================== FALLBACK: MANUAL TEXT ENTRY ====================
+  if (!importForm.name.trim()) {
+    store.showToast('请点击「选择文件夹」或「批量选择文件」选取本地文档')
+    return
+  }
+  importing.value = true
   try {
     const res = await waiApi.importDocument({
       ...importForm,
-      platform: importForm.origin === 'cloud' ? '云端导入' : '本地文件',
-      parser: importForm.origin === 'cloud' ? '云端结构化解析' : '内置文档解析器',
+      folderPath: '',
+      platform: '本地手动输入',
+      parser: '内置文档解析器',
     })
     importOpen.value = false
     importForm.name = ''
-    importForm.folderPath = '/'
     importForm.sampleContent = ''
     await store.refreshAuthorizedData()
     store.showToast(
@@ -694,12 +1348,13 @@ async function submitImport() {
         ? `已幂等复用已有入库任务 (${res.job.id})`
         : `已推入异步向量化队列 (${res.job.id})，正在切分与生成向量...`,
     )
-    // Refresh after async worker completes embedding
     window.setTimeout(() => {
       void store.refreshAuthorizedData()
     }, 900)
   } catch (err: any) {
     store.showToast(err?.message || '导入失败')
+  } finally {
+    importing.value = false
   }
 }
 

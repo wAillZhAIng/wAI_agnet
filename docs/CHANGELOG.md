@@ -1,28 +1,32 @@
 # wAi 变更日志（CHANGELOG）
 
-## [feat/harness-hardening] - 2026-12-02
+## [2026-12-02] 知识库批量导入、权限分级、设置中心美化与一键启动加固
+
+### 知识库与导入体验升级
+- 新增本地批量文件与文件夹上传接口 `POST /api/wai/documents/upload-batch`：前端支持原生「选择文件夹」（`webkitdirectory` 自动保留子目录层级供对话 `@` 检索）与「批量选择文件」，自动过滤系统隐藏文件，内置 UTF-8 路径还原、Magic-Byte 校验与非管理员 `ownerDeptId` 锁定。
+- 新增云端文档链接批量解析接口 `POST /api/wai/documents/import-urls`：前端支持点击 `+` 无上限添加文档链接与多行粘贴自动拆分，后端以受控并发池抓取网页/Markdown/PDF/Office 文档，并对初始地址及全部 `301/302` 重定向跳点执行 SSRF 校验。
+- 新增持久化归属知识库管理接口 `GET/POST /api/wai/kbs` 与 `DELETE /api/wai/kbs/:id`：L3 部门管理员与 L4 系统管理员可新增知识库，L4 系统管理员可安全删除知识库（含最后 1 库兜底与含文档二次确认）。
+- 移除知识库顶部冗余的「仅展示您有权访问的文档（零存在性泄露）」文案。
+
+### 设置中心与存储能力优化
+- 精简非系统管理员设置中心：去分类扁平化仅展示「成员管理」「长期记忆」「模型管理」，「成员管理」仅保留部门专属注册邀请链接板块。
+- 隐藏冗余的「解析与云端同步」入口并清理废旧无引用前端组件（`ParserTab.vue`、`contextBudget.ts`）。
+- 为「存储能力」补齐 `PUT /api/wai/storages/:id`（编辑）与 `DELETE /api/wai/storages/:id`（删除），内置默认存储禁删、至少保留 1 项及审计日志保护。
+- 采用固定窄左栏（去徽章、单行防折行）+ 放宽右侧画布重构设置中心排版布局，全面修复中窄屏下的文字换行挤压问题。
+
+### 启动脚本与构建可靠性修复
+- 升级 `start-wai.ps1` 与 `start-wai.sh`：首次启动自动生成两把互不相同的 64 位随机强密钥（`WAI_AUTH_SECRET` 与 `WAI_KMS_KEY`）写入本机 `.env` 并自动加载，兼顾零配置开箱即用与生产级安全。
+- 修复 Windows 盘符大小写不一致导致 Vite 重复打包两份 `pinia` 实例引发白屏的问题（`web/vite.config.ts` 增加 `resolve.dedupe: ['vue', 'pinia']` 并基于 `process.cwd()` 统一 `@` 路径）。
+
+---
+
+## [2026-12-02] Agent Harness P0–P3 工程加固
 
 ### P0 安全策略引擎、数据出境与认证加固
-- 新增统一 [policyEngine.ts](file:///d:/RAGAGENT/server/src/security/policyEngine.ts)：实现 `SecurityPolicyEngine`、`DataEgressGateway`、派生数据权限溯源复核与 `BufferedSseDlpStream`（非 token 中间切分边界滑窗）。
-- 升级 [crypto.ts](file:///d:/RAGAGENT/server/src/security/crypto.ts) 与 [auth.ts](file:///d:/RAGAGENT/server/src/auth.ts)：分离 `WAI_AUTH_SECRET`（签名）与 `WAI_KMS_KEY`（AES-256-GCM v2 加密），支持 `WAI_KMS_PREVIOUS_KEYS` 密钥轮换、生产启动强失败门禁、显式 `CORS_ALLOWED_ORIGINS` 及一次性 `/api/wai/auth/bootstrap`。
-- 修复资源级鉴权：为 `/api/wai/runs/:id/cancel`、`/api/wai/runs/:id/trace`、`/api/wai/context/compact`、`/api/wai/attachments` 补齐所有权校验；显式请求无权/停用 Agent 严格返回 `403/404`。
-- 修复知识库范围计算：强制计算 `User ∩ Agent ∩ Session` 严格交集，空集合不再退化为无限制检索。
-- 加固 Prompt 信任边界：拒绝客户端提交 `system`/`tool`/`tool_call_id` 伪造载荷；禁用客户端传入 `contextSummary`。
-- `checkAndRecordDlpAtomic` 升级为事务异常时故障关闭（fail-closed）。
+- 新增统一 `server/src/security/policyEngine.ts`：实现 `SecurityPolicyEngine`、`DataEgressGateway`、派生数据权限溯源复核与 `BufferedSseDlpStream`（非 token 中间切分边界滑窗）。
+- 升级 `server/src/security/crypto.ts` 与 `server/src/auth.ts`：分离 `WAI_AUTH_SECRET`（签名）与 `WAI_KMS_KEY`（AES-256-GCM v2 加密），支持 `WAI_KMS_PREVIOUS_KEYS` 密钥轮换、生产启动强失败门禁、显式 `CORS_ALLOWED_ORIGINS` 及一次性 `/api/wai/auth/bootstrap`。
+- 修复资源级鉴权、知识库 `User ∩ Agent ∩ Session` 严格交集、Prompt 信任边界与故障关闭原子 DLP。
 
-### P1 Agent Runtime、队列 Fencing Token 与官方 MCP SDK
-- 重构 [runtime.ts](file:///d:/RAGAGENT/server/src/agent/runtime.ts)：引入完整 `AgentRunStatus` 持久化状态机（含 `partial_completed`、`execution_unknown`）、结构化 `GoalVerification`、单轮受控并行只读工具 + 串行审批队列持久化恢复、批准后权限二次复核、以及 SSE 首包 `event: run` 即时下发 `runId` 支持真实后端取消。
-- 新增数据库事务原子抢占 `repo.claimApprovalAtomically()`，消除并发批准导致的重复执行。
-- 升级 [jobQueue.ts](file:///d:/RAGAGENT/server/src/jobQueue.ts) 与 [resilience.ts](file:///d:/RAGAGENT/server/src/resilience.ts)：引入 `lease_version` Fencing Token、用户作用域幂等键、优雅停机 `stopAndDrain()`、熔断器 `HALF_OPEN` 并发探测限制、无竞态原子槽位交接 `ConcurrencyGovernor` 与双释放免疫。
-- 迁移 [mcpManager.ts](file:///d:/RAGAGENT/server/src/mcp/mcpManager.ts) 至官方 `@modelcontextprotocol/sdk`，新发现工具默认禁用，增加 JSON Schema 入参校验与部门级授权白名单。
-
-### P2 Skills、Context Engineering、SQL 下推 RAG 与附件校验
-- 升级 [skillLoader.ts](file:///d:/RAGAGENT/server/src/skills/skillLoader.ts) 支持三层渐进式披露（Catalog / `SKILL.md` / `references/`），工具依赖严格交集，脚本保持默认禁用等待沙箱隔离。
-- 修复服务端 Rolling Checkpoint 跨轮自动重载与来源文档撤权复核；升级 [tokenizer.ts](file:///d:/RAGAGENT/server/src/tokenizer.ts) 按模型独立校准；[unifiedProvider.ts](file:///d:/RAGAGENT/server/src/llm/unifiedProvider.ts) 仅在真实流式首 token 记录 TTFT。
-- 升级 [ragEngine.ts](file:///d:/RAGAGENT/server/src/ragEngine.ts) 与 [store.ts](file:///d:/RAGAGENT/server/src/store.ts) 实现 SQL 权限下推候选检索、Embedding 向量空间兼容校验与相关性长期记忆筛选。
-- 升级 [attachmentService.ts](file:///d:/RAGAGENT/server/src/attachments/attachmentService.ts) 增加文件魔数校验、ZIP 炸弹防护、密级控制与真实 VLM `image_url` 多模态格式发送。
-
-### P3 可观测性、自动化测试、Docker 与 CI
-- 新增 `wai_execution_traces` 父子 Span 持久化与 `GET /api/wai/runs/:id/trace` 查询接口。
-- 新增 Vitest 自动化测试套件（`unit.security.test.ts`、`queue.fencing.test.ts`、`integration.harness.test.ts`），在 SQLite WAL 与 Docker PostgreSQL 16 + `pgvector` 双库均 100% 通过。
-- 强化 `Dockerfile`（非 root、健康检查）、`docker-compose.yml`（默认 SQLite + 可选 PostgreSQL profile）、`.env.example` 与 `.github/workflows/ci.yml`。
+### P1–P3 运行时、MCP/Skills、RAG、可观测性与 CI
+- 重构 `server/src/agent/runtime.ts`（持久化状态机、`GoalVerification`、只读并行+审批串行、原子审批抢占、重启恢复与取消）；升级 `jobQueue.ts`（Fencing Token）与 `resilience.ts`；迁移 `mcpManager.ts` 至官方 `@modelcontextprotocol/sdk`。
+- 升级三层渐进式披露 `skillLoader.ts`、服务端 Rolling Checkpoint 重载、SQL 下推混合 RAG、`attachmentService.ts` 魔数/压缩炸弹防护、`wai_execution_traces`、Vitest 全链路测试、Docker 与 GitHub Actions CI。

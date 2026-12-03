@@ -32,9 +32,9 @@ Core design principles:
 ## Architecture & Four Navigation Modules
 
 1. **Chat (`web/src/components/ChatView.vue`)**: Widened `max-w-5xl` minimal composer (`[Agent ▾]` → `[Attach]` → `[@]` multi-level scope picker for Shared Space / KB / Folder / File), SSE streaming with buffered Response DLP, real backend cancel, citations, and persistent human-in-the-loop approval cards.
-2. **Knowledge Base (`web/src/components/KnowledgeView.vue`)**: Department KBs, Cross-Department Shared Space, folder organization, Standard vs ACL Chunk mode, and per-document DLP policies.
+2. **Knowledge Base (`web/src/components/KnowledgeView.vue`)**: Persistent Knowledge Bases (L3/L4 create, L4 delete), native local folder (`webkitdirectory`) & multi-file batch upload preserving directory hierarchy, unlimited `+` cloud document URL batch parsing with SSRF redirect protection, Cross-Department Shared Space, Standard vs ACL Chunk mode, and per-document DLP policies.
 3. **Agents (`web/src/components/AgentsView.vue`)**: Three-column editor (Agent List | Unified Config | Live Test Preview), creator-chosen visibility (`private` / `department`), single primary model binding, Skills, MCP tools, KB & memory settings.
-4. **Settings (`web/src/components/settings/SettingsView.vue`)**: RBAC & invites, Long-term Memory, Unified Model Registry, `llama.cpp` / Ollama management, Parsers & Cloud Connectors, Storage, and Super-Admin Telemetry & RAG Evaluation (`TelemetryTab.vue`).
+4. **Settings (`web/src/components/settings/SettingsView.vue`)**: Streamlined role-aware navigation (Member Management / Long-Term Memory / Model Registry for standard users; plus `llama.cpp` / Ollama engines, Storage with safe edit/delete, and Telemetry & RAG Evaluation for Super Admins).
 
 ---
 
@@ -91,18 +91,11 @@ TEST_DATABASE_URL="postgres://wai:pass@127.0.0.1:5432/wai_test" npx --prefix ser
 
 ---
 
-## Engineering & Acceptance Documentation
+## Documentation
 
-All engineering reports live in [`docs/`](docs/):
-- [ENGINEERING_AUDIT.md](docs/ENGINEERING_AUDIT.md) — Line-level audit & defect fix ledger
-- [ARCHITECTURE.md](docs/ARCHITECTURE.md) — System & module boundaries
+Core engineering documentation lives in [`docs/`](docs/):
+- [ARCHITECTURE.md](docs/ARCHITECTURE.md) — System architecture & module boundaries
 - [SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — Auth, RBAC/ACL, Egress Gateway & DLP boundaries
-- [AGENT_RUNTIME.md](docs/AGENT_RUNTIME.md) — Execution modes, state machine, ReAct, approvals & tracing
-- [CONTEXT_ENGINEERING.md](docs/CONTEXT_ENGINEERING.md) — Server-SSOT context, tokenizer calibration & compaction
-- [MCP_SKILLS_GUIDE.md](docs/MCP_SKILLS_GUIDE.md) — Official MCP SDK & Progressive Disclosure Skills
-- [DATABASE_MIGRATION.md](docs/DATABASE_MIGRATION.md) — SQLite/PostgreSQL schema evolution & rollback
-- [TEST_REPORT.md](docs/TEST_REPORT.md) — Verified test execution results
-- [PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md) — 1k/10k/100k chunk scaling & concurrency benchmarks
-- [DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) — Docker, OS differences, security & operations
-- [ACCEPTANCE_REPORT.md](docs/ACCEPTANCE_REPORT.md) — Formal `PASS / PARTIAL / BLOCKED` acceptance matrix
-- [CHANGELOG.md](docs/CHANGELOG.md) — Detailed changelog
+- [AGENT_RUNTIME.md](docs/AGENT_RUNTIME.md) — Execution modes, state machine, ReAct, MCP/Skills & tracing
+- [DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) — Local scripts, Docker, SQLite/PostgreSQL & security operations
+- [CHANGELOG.md](docs/CHANGELOG.md) — Version changelog

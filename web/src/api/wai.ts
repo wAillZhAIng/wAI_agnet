@@ -76,6 +76,16 @@ export interface DocumentAcl {
   dlp: DlpPolicy
 }
 
+export interface KnowledgeBaseRecord {
+  id: string
+  name: string
+  type: string
+  desc: string
+  ownerDeptId?: string
+  createdBy?: string
+  createdAt?: string
+}
+
 export interface KnowledgeDocument {
   id: string
   kbId: string
@@ -544,6 +554,19 @@ export const waiApi = {
     requestJson<{ success: boolean; invite: DeptInviteLink }>('/api/wai/invites', { method: 'POST', body: JSON.stringify(payload) }),
   deleteInvite: (code: string) => requestJson<{ success: boolean }>(`/api/wai/invites/${encodeURIComponent(code)}`, { method: 'DELETE' }),
 
+  // Knowledge Bases (L3/L4 Create, L4 Delete)
+  listKbs: () => requestJson<{ kbs: KnowledgeBaseRecord[] }>('/api/wai/kbs'),
+  createKb: (payload: { name: string; type?: string; desc?: string; ownerDeptId?: string }) =>
+    requestJson<{ success: boolean; kb: KnowledgeBaseRecord }>('/api/wai/kbs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteKb: (id: string, deleteDocs = false) =>
+    requestJson<{ success: boolean; deletedDocs: number }>(
+      `/api/wai/kbs/${id}${deleteDocs ? '?deleteDocs=true' : ''}`,
+      { method: 'DELETE' },
+    ),
+
   // Documents, Shared Space & @ Scope Options
   listDocuments: () => requestJson<{ documents: KnowledgeDocument[] }>('/api/wai/documents'),
   getSharedSpace: () => requestJson<{ sharedWithMe: KnowledgeDocument[]; sharedByUs: KnowledgeDocument[] }>('/api/wai/shared-space'),
@@ -553,6 +576,71 @@ export const waiApi = {
       '/api/wai/documents',
       { method: 'POST', body: JSON.stringify(payload) },
     ),
+  async uploadDocumentsBatch(params: {
+    files: Array<{ file: File; relativePath?: string }>
+    kbId: string
+    chunkMode: ChunkMode
+    ownerDeptId: string
+    securityLevel: ClearanceLevel
+    visibility: DocVisibility
+  }): Promise<{
+    success: boolean
+    summary: { total: number; queued: number; deduplicated: number; skipped: number; failed: number }
+    results: Array<{
+      filename: string
+      folderPath: string
+      status: 'queued' | 'deduplicated' | 'skipped' | 'error'
+      docId?: string
+      jobId?: string
+      reason?: string
+    }>
+  }> {
+    const fd = new FormData()
+    const relativePaths: string[] = []
+    for (const item of params.files) {
+      fd.append('files', item.file)
+      relativePaths.push(item.relativePath || '')
+    }
+    fd.append('relativePaths', JSON.stringify(relativePaths))
+    fd.append('kbId', params.kbId)
+    fd.append('chunkMode', params.chunkMode)
+    fd.append('ownerDeptId', params.ownerDeptId)
+    fd.append('securityLevel', String(params.securityLevel))
+    fd.append('visibility', params.visibility)
+
+    const res = await fetch('/api/wai/documents/upload-batch', {
+      method: 'POST',
+      headers: buildAuthHeaders(),
+      body: fd,
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.message || `批量上传失败 (HTTP ${res.status})`)
+    return data
+  },
+  importDocumentUrls: (payload: {
+    urls: string[]
+    kbId: string
+    chunkMode: ChunkMode
+    ownerDeptId: string
+    securityLevel: ClearanceLevel
+    visibility: DocVisibility
+  }) =>
+    requestJson<{
+      success: boolean
+      summary: { total: number; queued: number; deduplicated: number; failed: number }
+      results: Array<{
+        url: string
+        title?: string
+        folderPath?: string
+        status: 'queued' | 'deduplicated' | 'error'
+        docId?: string
+        jobId?: string
+        reason?: string
+      }>
+    }>('/api/wai/documents/import-urls', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   updateDocumentAcl: (id: string, payload: Record<string, unknown>) =>
     requestJson<{ success: boolean; document: KnowledgeDocument }>(`/api/wai/documents/${id}/acl`, {
       method: 'PUT',
@@ -758,7 +846,13 @@ export const waiApi = {
   listStorages: () => requestJson<{ storages: StorageBackendRecord[] }>('/api/wai/storages'),
   addStorage: (payload: Partial<StorageBackendRecord>) =>
     requestJson<{ success: boolean; storage: StorageBackendRecord }>('/api/wai/storages', { method: 'POST', body: JSON.stringify(payload) }),
+  updateStorage: (id: string, payload: Partial<StorageBackendRecord>) =>
+    requestJson<{ success: boolean; storage: StorageBackendRecord }>(`/api/wai/storages/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   setDefaultStorage: (id: string) => requestJson<{ success: boolean }>(`/api/wai/storages/${id}/default`, { method: 'PUT' }),
+  deleteStorage: (id: string) => requestJson<{ success: boolean }>(`/api/wai/storages/${id}`, { method: 'DELETE' }),
   listCloudConnectors: () => requestJson<{ connectors: CloudConnector[] }>('/api/wai/cloud-connectors'),
   updateCloudConnector: (id: string, payload: Record<string, unknown>) =>
     requestJson<{ success: boolean; connector: CloudConnector }>(`/api/wai/cloud-connectors/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),

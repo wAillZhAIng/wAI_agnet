@@ -1,51 +1,51 @@
 <template>
   <div class="space-y-4 text-xs">
     <!-- 1. Department Invite Links Generator (Recommended Employee Onboarding) -->
-    <div v-if="canManageInvites" class="rounded-2xl border border-indigo-200 dark:border-indigo-900 bg-white dark:bg-slate-900 p-5 space-y-4">
+    <div class="rounded-2xl border border-indigo-200 dark:border-indigo-900 bg-white dark:bg-slate-900 p-5 space-y-4">
       <div>
-        <div class="flex items-center gap-2">
-          <h2 class="text-base font-semibold">部门专属注册邀请链接（推荐发群使用）</h2>
-          <span class="px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[11px]">
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="text-base font-semibold">部门专属注册邀请链接</h2>
+          <span class="px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[11px] whitespace-nowrap">
             自动分配部门与权限
           </span>
         </div>
         <p class="text-slate-500 mt-1">
-          生成对应部门的专属链接发给员工；员工点开注册后会自动归属该部门与权限等级，直接看到该部门下你创建的知识库及跨部门共享文件。
+          生成对应部门的专属链接发给员工；员工点开注册后会自动归属该部门与权限等级，直接看到该部门下创建的知识库及跨部门共享文件。
         </p>
       </div>
 
       <!-- LAN Base URL Hint -->
-      <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-        <span class="text-slate-500">邀请链接访问地址（局域网员工可访问）：</span>
+      <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
+        <span class="text-slate-500 whitespace-nowrap">邀请链接访问地址（局域网可访问）：</span>
         <input
           v-model="inviteBaseOrigin"
-          class="w-64 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
+          class="flex-1 min-w-[200px] sm:max-w-sm px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
         />
       </div>
 
-      <!-- Generator Controls -->
-      <div class="grid sm:grid-cols-5 gap-2.5">
-        <select v-model="inviteDraft.deptId" class="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+      <!-- Generator Controls (Super Admin & Dept Admin) -->
+      <div v-if="canManageInvites" class="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+        <select v-model="inviteDraft.deptId" class="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 min-w-0">
           <option v-for="d in selectableInviteDepts" :key="d.id" :value="d.id">目标部门：{{ d.name }}</option>
         </select>
-        <select v-model="inviteDraft.role" @change="syncInviteClearance" class="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+        <select v-model="inviteDraft.role" @change="syncInviteClearance" class="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 min-w-0">
           <option value="viewer">L1 · 只读成员</option>
           <option value="contributor">L2 · 知识协作者</option>
-          <option v-if="isSuperAdmin" value="dept_admin">L3 · 部门管理员</option>
+          <option v-if="isEffectiveSuperAdmin" value="dept_admin">L3 · 部门管理员</option>
         </select>
-        <select v-model.number="inviteDraft.clearanceLevel" class="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+        <select v-model.number="inviteDraft.clearanceLevel" class="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 min-w-0">
           <option :value="1">密级：L1 公开</option>
           <option :value="2">密级：L2 内部</option>
           <option :value="3">密级：L3 受限</option>
         </select>
-        <select v-model.number="inviteDraft.expireDays" class="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+        <select v-model.number="inviteDraft.expireDays" class="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 min-w-0">
           <option :value="7">7 天有效</option>
           <option :value="30">30 天有效</option>
           <option :value="0">永久有效</option>
         </select>
         <button
           @click="createInvite"
-          class="px-3.5 py-2 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500"
+          class="px-3.5 py-2 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 whitespace-nowrap sm:col-span-2 lg:col-span-1"
         >
           + 生成邀请链接
         </button>
@@ -78,6 +78,7 @@
               复制邀请链接
             </button>
             <button
+              v-if="canManageInvites"
               @click="removeInvite(inv.code)"
               class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-500"
             >
@@ -87,13 +88,13 @@
         </div>
       </div>
       <div v-else class="text-center py-4 text-slate-400 border border-dashed border-slate-200 dark:border-slate-700 rounded-xl">
-        尚未生成邀请链接，点击上方「+ 生成邀请链接」即可复制发给对应部门同事
+        {{ canManageInvites ? '尚未生成邀请链接，点击上方「+ 生成邀请链接」即可复制发给对应部门同事' : '当前部门暂无可用邀请链接（仅部门管理员或系统管理员可生成）' }}
       </div>
     </div>
 
-    <!-- 2. Pending Registration Approvals -->
+    <!-- 2. Pending Registration Approvals (Super Admin Only) -->
     <div
-      v-if="isSuperAdmin && pendingUsers.length"
+      v-if="isEffectiveSuperAdmin && pendingUsers.length"
       class="rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50/40 dark:bg-amber-950/20 p-5 space-y-3"
     >
       <div class="flex items-center justify-between">
@@ -132,8 +133,8 @@
       </div>
     </div>
 
-    <!-- 3. Department Tags Management -->
-    <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+    <!-- 3. Department Tags Management (Super Admin Only) -->
+    <div v-if="isEffectiveSuperAdmin" class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
       <div>
         <h2 class="text-base font-semibold">部门标签体系</h2>
         <p class="text-slate-500 mt-0.5">用于绑定账号归属、文档切片 ACL 隔离及跨部门共享空间精准授权</p>
@@ -160,8 +161,8 @@
       </div>
     </div>
 
-    <!-- 4. Active Accounts & Permissions Table -->
-    <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+    <!-- 4. Active Accounts & Permissions Table (Super Admin Only) -->
+    <div v-if="isEffectiveSuperAdmin" class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 class="text-base font-semibold">正式账号与权限等级（L1–L4）</h2>
@@ -214,7 +215,7 @@
       <div class="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
         <table class="w-full text-left border-collapse">
           <thead>
-            <tr class="border-b border-slate-100 dark:border-slate-800 text-slate-500 bg-slate-50/70 dark:bg-slate-800/40">
+            <tr class="border-b border-slate-100 dark:border-slate-800 text-slate-500 bg-slate-50/70 dark:bg-slate-800/40 whitespace-nowrap">
               <th class="py-2.5 px-4 font-medium">账号 / 姓名</th>
               <th class="py-2.5 px-4 font-medium">角色与密级等级</th>
               <th class="py-2.5 px-4 font-medium">归属部门标签</th>
@@ -223,11 +224,11 @@
           </thead>
           <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
             <tr v-for="u in activeUsers" :key="u.id" class="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
-              <td class="py-3 px-4">
+              <td class="py-3 px-4 whitespace-nowrap">
                 <div class="font-semibold">{{ u.displayName }}</div>
                 <div class="font-mono text-[11px] text-slate-400">@{{ u.username }}</div>
               </td>
-              <td class="py-3 px-4">
+              <td class="py-3 px-4 whitespace-nowrap">
                 <div class="flex items-center gap-1.5">
                   <span class="px-2 py-0.5 rounded font-mono bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
                     L{{ u.clearanceLevel }}
@@ -235,23 +236,23 @@
                   <span>{{ store.roleLabel(u.role) }}</span>
                 </div>
               </td>
-              <td class="py-3 px-4">
+              <td class="py-3 px-4 whitespace-nowrap">
                 <span class="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-medium">
                   {{ store.deptName(u.primaryDeptId) }}
                 </span>
               </td>
-              <td class="py-3 px-4 text-right space-x-2">
+              <td class="py-3 px-4 text-right space-x-2 whitespace-nowrap">
                 <button
                   v-if="isSuperAdmin"
                   @click="openEditUser(u)"
-                  class="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 hover:border-indigo-500"
+                  class="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 hover:border-indigo-500 whitespace-nowrap"
                 >
                   调部门/改密
                 </button>
                 <button
                   v-if="isSuperAdmin && u.id !== store.realUser?.id"
                   @click="removeUser(u.id)"
-                  class="text-slate-400 hover:text-rose-500"
+                  class="text-slate-400 hover:text-rose-500 whitespace-nowrap"
                 >
                   删除
                 </button>
@@ -314,11 +315,12 @@ import { useWaiStore } from '@/stores/wai'
 
 const store = useWaiStore()
 const isSuperAdmin = computed(() => store.realUser?.role === 'super_admin')
+const isEffectiveSuperAdmin = computed(() => store.effectiveUser?.role === 'super_admin')
 const canManageInvites = computed(
-  () => store.realUser?.role === 'super_admin' || store.effectiveUser?.role === 'dept_admin',
+  () => isEffectiveSuperAdmin.value || store.effectiveUser?.role === 'dept_admin',
 )
 const selectableInviteDepts = computed(() => {
-  if (isSuperAdmin.value) return store.departments
+  if (isEffectiveSuperAdmin.value) return store.departments
   return store.departments.filter((d) => d.id === store.effectiveUser?.primaryDeptId)
 })
 

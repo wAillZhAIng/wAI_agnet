@@ -12,6 +12,7 @@ import type {
   DeptInviteLink,
   DocumentAcl,
   ExecutionTraceSpan,
+  KnowledgeBaseRecord,
   KnowledgeChunkRecord,
   KnowledgeDocRecord,
   LlamaInstanceConfig,
@@ -193,6 +194,14 @@ function defaultStorages(): StorageBackendRecord[] {
   ]
 }
 
+function defaultKnowledgeBases(): KnowledgeBaseRecord[] {
+  return [
+    { id: 'kb-1', name: '核心业务与架构文档库', type: '文档库', desc: '支持普通 Chunk 与 ACL 权限切片双模式' },
+    { id: 'kb-2', name: '研发技术 Wiki', type: 'Wiki', desc: '对接 GitHub、GitLab、语雀、Confluence 与内部技术文档' },
+    { id: 'kb-3', name: '公开指南与 FAQ 库', type: 'FAQ', desc: '全员公开的员工手册与高频标准问答' },
+  ]
+}
+
 function defaultCloudConnectors(): CloudConnectorConfig[] {
   return [
     {
@@ -328,6 +337,7 @@ class Repository {
     await this.ensureKv('llama_instances', defaultLlamaInstances(now))
     await this.ensureKv('parsers', defaultParsers())
     await this.ensureKv('storages', defaultStorages())
+    await this.ensureKv('knowledge_bases', defaultKnowledgeBases())
     await this.ensureKv('cloud_connectors', defaultCloudConnectors())
 
     // Seed departments if empty
@@ -494,6 +504,9 @@ class Repository {
 
   getStorages = () => this.getKv<StorageBackendRecord[]>('storages', defaultStorages())
   setStorages = (v: StorageBackendRecord[]) => this.setKv('storages', v)
+
+  getKnowledgeBases = () => this.getKv<KnowledgeBaseRecord[]>('knowledge_bases', defaultKnowledgeBases())
+  setKnowledgeBases = (v: KnowledgeBaseRecord[]) => this.setKv('knowledge_bases', v)
 
   getCloudConnectors = () => this.getKv<CloudConnectorConfig[]>('cloud_connectors', defaultCloudConnectors())
   setCloudConnectors = (v: CloudConnectorConfig[]) => this.setKv('cloud_connectors', v)

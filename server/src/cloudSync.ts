@@ -1,5 +1,8 @@
+import path from 'node:path'
+import { parseAttachmentBuffer, verifyFileMagicBytes } from './attachments/attachmentService.js'
 import { embedTexts, splitTextIntoChunks } from './ragEngine.js'
 import { circuitBreakers, withRetry } from './resilience.js'
+import { securityPolicy } from './security/policyEngine.js'
 import { repo } from './store.js'
 import type { CloudConnectorConfig, DocumentAcl, KnowledgeChunkRecord, KnowledgeDocRecord } from './types.js'
 
@@ -9,7 +12,7 @@ interface FetchedRemoteDoc {
   content: string
 }
 
-function stripHtml(html: string): string {
+export function stripHtml(html: string): string {
   return html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -19,9 +22,215 @@ function stripHtml(html: string): string {
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
+}
+
+const MAX_REMOTE_DOC_BYTES = 15 * 1024 * 1024 // 15 MB
+const MAX_REDIRECT_HOPS = 4
+
+export interface ExtractedUrlDocument {
+  url: string
+  finalUrl: string
+  title: string
+  folderPath: string
+  content: string
+  contentType: string
+}
+
+function decodeHtmlEntities(s: string): string {
+  return s
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .trim()
+}
+
+function deriveUrlTitle(finalUrl: string, contentDisposition: string | null, htmlTitle?: string): string {
+  if (htmlTitle && htmlTitle.trim()) {
+    return decodeHtmlEntities(htmlTitle).slice(0, 100)
+  }
+  if (contentDisposition) {
+    const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;\r\n]+)/i)
+    if (utf8Match?.[1]) {
+      try {
+        return decodeURIComponent(utf8Match[1]).slice(0, 100)
+      } catch {}
+    }
+    const plainMatch = contentDisposition.match(/filename="?([^";\r\n]+)"?/i)
+    if (plainMatch?.[1]) {
+      return plainMatch[1].trim().slice(0, 100)
+    }
+  }
+  try {
+    const u = new URL(finalUrl)
+    const seg = u.pathname.split('/').filter(Boolean).pop()
+    if (seg) {
+      return decodeURIComponent(seg).slice(0, 100)
+    }
+    return u.hostname
+  } catch {
+    return finalUrl.replace(/^https?:\/\//i, '').slice(0, 80)
+  }
+}
+
+/**
+ * Safely fetches and extracts text from an HTTP/HTTPS document URL.
+ * Validates SSRF destination policy on the initial URL AND every redirect hop.
+ * Supports HTML pages, Markdown/plain text/JSON/CSV, and downloadable PDF/DOCX/XLSX/PPTX files.
+ */
+export async function fetchAndExtractWebDocument(
+  rawUrl: string,
+  opts: { isSuperAdmin: boolean },
+): Promise<ExtractedUrlDocument> {
+  const trimmed = rawUrl.trim()
+  if (!/^https?:\/\//i.test(trimmed)) {
+    throw new Error('链接格式无效，仅支持以 http:// 或 https:// 开头的文档链接')
+  }
+
+  let currentUrl = trimmed
+  let response: Response | null = null
+
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    const check = await securityPolicy.validateEndpointDestination(currentUrl, {
+      isSuperAdmin: opts.isSuperAdmin,
+    })
+    if (!check.allowed) {
+      throw new Error(check.reason || '安全策略已拦截该目标地址')
+    }
+
+    const res = await fetch(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        'User-Agent': 'wAi-Knowledge-Sync/1.0',
+        Accept: 'text/html,text/markdown,text/plain,application/pdf,application/json,*/*;q=0.8',
+      },
+      signal: AbortSignal.timeout(15_000),
+    })
+
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location')
+      if (!loc) throw new Error(`HTTP ${res.status} 重定向缺少 Location 头`)
+      currentUrl = new URL(loc, currentUrl).toString()
+      if (hop === MAX_REDIRECT_HOPS) {
+        throw new Error(`重定向次数超过上限 (${MAX_REDIRECT_HOPS})`)
+      }
+      continue
+    }
+
+    if (!res.ok) {
+      throw new Error(`抓取失败: HTTP ${res.status}`)
+    }
+    response = res
+    break
+  }
+
+  if (!response) {
+    throw new Error('无法获取远端文档响应')
+  }
+
+  const contentLength = Number(response.headers.get('content-length') || 0)
+  if (contentLength > MAX_REMOTE_DOC_BYTES) {
+    throw new Error(`远端文档体积超出安全上限 (${Math.round(MAX_REMOTE_DOC_BYTES / 1024 / 1024)} MB)`)
+  }
+
+  const arrayBuf = await response.arrayBuffer()
+  const buf = Buffer.from(arrayBuf)
+  if (buf.length === 0) {
+    throw new Error('远端文档返回内容为空')
+  }
+  if (buf.length > MAX_REMOTE_DOC_BYTES) {
+    throw new Error(`远端文档体积超出安全上限 (${Math.round(MAX_REMOTE_DOC_BYTES / 1024 / 1024)} MB)`)
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase()
+  const contentDisposition = response.headers.get('content-disposition')
+  const parsedFinal = new URL(currentUrl)
+  const urlExt = path.extname(parsedFinal.pathname).toLowerCase()
+  const folderPath = `/云端链接/${parsedFinal.hostname}`
+
+  // Detect downloadable binary Office/PDF documents
+  let detectedBinaryExt = ''
+  if (contentType.includes('application/pdf') || urlExt === '.pdf') {
+    detectedBinaryExt = '.pdf'
+  } else if (
+    contentType.includes('wordprocessingml.document') ||
+    urlExt === '.docx'
+  ) {
+    detectedBinaryExt = '.docx'
+  } else if (
+    contentType.includes('spreadsheetml.sheet') ||
+    urlExt === '.xlsx'
+  ) {
+    detectedBinaryExt = '.xlsx'
+  } else if (
+    contentType.includes('presentationml.presentation') ||
+    urlExt === '.pptx'
+  ) {
+    detectedBinaryExt = '.pptx'
+  }
+
+  if (detectedBinaryExt) {
+    const magic = verifyFileMagicBytes(buf, detectedBinaryExt)
+    if (!magic.valid) {
+      throw new Error(`远端文件校验未通过：${magic.reason}`)
+    }
+    const baseTitle = deriveUrlTitle(currentUrl, contentDisposition)
+    const filename = baseTitle.toLowerCase().endsWith(detectedBinaryExt)
+      ? baseTitle
+      : `${baseTitle}${detectedBinaryExt}`
+    const content = await parseAttachmentBuffer(buf, filename, contentType || 'application/octet-stream')
+    if (!content.trim()) throw new Error('远端文档未提取到有效正文')
+    return {
+      url: trimmed,
+      finalUrl: currentUrl,
+      title: filename,
+      folderPath,
+      content: content.trim(),
+      contentType: contentType || detectedBinaryExt,
+    }
+  }
+
+  // Text / HTML / Markdown / JSON / CSV
+  const rawText = buf.toString('utf8')
+  const isHtml =
+    contentType.includes('text/html') ||
+    contentType.includes('application/xhtml') ||
+    /<!doctype\s+html|<html[\s>]|<body[\s>]/i.test(rawText.slice(0, 2000))
+
+  if (isHtml) {
+    const titleMatch = rawText.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
+    const title = deriveUrlTitle(currentUrl, contentDisposition, titleMatch?.[1])
+    const content = stripHtml(rawText)
+    if (!content) throw new Error('抓取页面正文为空（可能是纯客户端渲染或需要登录鉴权）')
+    return {
+      url: trimmed,
+      finalUrl: currentUrl,
+      title,
+      folderPath,
+      content,
+      contentType: contentType || 'text/html',
+    }
+  }
+
+  const content = rawText.trim()
+  if (!content) throw new Error('远端文档内容为空')
+  const title = deriveUrlTitle(currentUrl, contentDisposition)
+  return {
+    url: trimmed,
+    finalUrl: currentUrl,
+    title,
+    folderPath,
+    content,
+    contentType: contentType || 'text/plain',
+  }
 }
 
 async function fetchJsonWithGuard(service: string, url: string, headers: Record<string, string>, init?: RequestInit) {

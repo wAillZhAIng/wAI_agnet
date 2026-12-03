@@ -883,4 +883,223 @@ describe(`Full Harness Integration Suite (${USE_PG ? 'PostgreSQL+pgvector' : 'SQ
     expect(evalRes.json.report.unauthorizedLeaks).toBe(0)
     expect(evalRes.json.report.recallAtK).toBeGreaterThanOrEqual(0.99)
   })
+
+  it('6. Batch local folder upload & unlimited cloud URL batch import enforce RBAC, magic-bytes, folder paths & SSRF', async () => {
+    // Create an L1 viewer to verify 403 block on both batch endpoints
+    const viewerName = `viewer_${Date.now().toString().slice(-4)}`
+    await api('/api/wai/users', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        username: viewerName,
+        password: 'Password1!',
+        displayName: '访客丙',
+        role: 'viewer',
+        clearanceLevel: 1,
+        primaryDeptId: 'dept-rd',
+      },
+    })
+    const viewerToken = (
+      await api('/api/wai/auth/login', { method: 'POST', body: { username: viewerName, password: 'Password1!' } })
+    ).json.token
+
+    // 1. Viewer (L1) is strictly rejected on batch upload & batch URL import
+    const viewerFd = new FormData()
+    viewerFd.append('files', new Blob(['hello world'], { type: 'text/plain' }), 'a.txt')
+    const viewerUploadRes = await fetch(`${BASE}/api/wai/documents/upload-batch`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${viewerToken}` },
+      body: viewerFd,
+    })
+    expect(viewerUploadRes.status).toBe(403)
+
+    const viewerUrlRes = await api('/api/wai/documents/import-urls', {
+      method: 'POST',
+      token: viewerToken,
+      body: { urls: ['http://127.0.0.1:1/test'] },
+    })
+    expect(viewerUrlRes.status).toBe(403)
+
+    // 2. Contributor (L2/L3) batch folder upload preserves Chinese relative folder paths,
+    // skips unsupported/hidden files, rejects spoofed PDF magic bytes, and locks ownerDeptId!
+    const fd = new FormData()
+    fd.append('files', new Blob(['# 架构评审\n微服务网关方案与压测数据'], { type: 'text/markdown' }), 'gateway.md')
+    fd.append('files', new Blob(['季度预算说明，研发团队云资源规划'], { type: 'text/plain' }), 'plan.txt')
+    fd.append('files', new Blob(['NOT_A_REAL_PDF_PAYLOAD'], { type: 'application/pdf' }), 'spoofed.pdf')
+    fd.append('files', new Blob(['hidden'], { type: 'application/octet-stream' }), '.DS_Store')
+    fd.append(
+      'relativePaths',
+      JSON.stringify([
+        '研发文档/架构评审/网关方案.md',
+        '研发文档/子目录/云资源规划.txt',
+        '研发文档/异常/伪造文档.pdf',
+        '研发文档/.DS_Store',
+      ]),
+    )
+    fd.append('kbId', 'kb-1')
+    fd.append('chunkMode', 'acl')
+    // Non-admin attempts to spoof ownerDeptId -> must be locked to dept-rd
+    fd.append('ownerDeptId', 'dept-finance')
+    fd.append('securityLevel', '2')
+    fd.append('visibility', 'department')
+
+    const batchRes = await fetch(`${BASE}/api/wai/documents/upload-batch`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${rdToken}` },
+      body: fd,
+    })
+    expect(batchRes.status).toBe(202)
+    const batchJson: any = await batchRes.json()
+    expect(batchJson.summary.queued).toBe(2)
+    expect(batchJson.summary.failed).toBe(1)
+    expect(batchJson.summary.skipped).toBe(1)
+
+    const queuedMd = batchJson.results.find((r: any) => r.filename === '网关方案.md')
+    expect(queuedMd?.status).toBe('queued')
+    expect(queuedMd?.folderPath).toBe('/研发文档/架构评审')
+    await waitJob(queuedMd.jobId, rdToken)
+
+    const rdDocs = await api('/api/wai/documents', { token: rdToken })
+    const uploadedDoc = rdDocs.json.documents.find((d: any) => d.id === queuedMd.docId)
+    expect(uploadedDoc).toBeTruthy()
+    expect(uploadedDoc.folderPath).toBe('/研发文档/架构评审')
+    expect(uploadedDoc.ownerDeptId).toBe('dept-rd') // locked, NOT dept-finance!
+    expect(uploadedDoc.status).toBe('ready')
+    expect(uploadedDoc.chunkCount).toBeGreaterThan(0)
+
+    // 3. Batch Cloud URL Import: start a real local HTTP doc server serving HTML + Markdown + SSRF redirect test
+    const docSrv = await new Promise<{ server: http.Server; port: number }>((resolve) => {
+      const s = http.createServer((req, res) => {
+        if (req.url === '/doc-html') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+          res.end('<html><head><title>企业云端部署手册</title></head><body><h1>部署指南</h1><p>支持 Docker Compose 一键启动与 PostgreSQL 向量检索。</p></body></html>')
+          return
+        }
+        if (req.url === '/doc-md.md') {
+          res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8' })
+          res.end('# API 规范\n所有接口必须携带 Bearer Token 鉴权。')
+          return
+        }
+        if (req.url === '/ssrf-redirect') {
+          res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' })
+          res.end()
+          return
+        }
+        res.writeHead(404).end('not found')
+      })
+      s.listen(0, '127.0.0.1', () => resolve({ server: s, port: (s.address() as { port: number }).port }))
+    })
+
+    try {
+      const urlImport = await api('/api/wai/documents/import-urls', {
+        method: 'POST',
+        token: rdToken,
+        body: {
+          urls: [
+            `http://127.0.0.1:${docSrv.port}/doc-html`,
+            `http://127.0.0.1:${docSrv.port}/doc-md.md`,
+            'http://169.254.169.254/latest/meta-data/',
+            `http://127.0.0.1:${docSrv.port}/ssrf-redirect`,
+          ],
+          kbId: 'kb-1',
+          chunkMode: 'acl',
+          ownerDeptId: 'dept-finance', // must be locked to dept-rd
+          securityLevel: 2,
+          visibility: 'department',
+        },
+      })
+      expect(urlImport.status).toBe(202)
+      expect(urlImport.json.summary.queued).toBe(2)
+      expect(urlImport.json.summary.failed).toBe(2) // Both direct metadata SSRF and 302 redirect SSRF blocked!
+
+      const htmlItem = urlImport.json.results.find((r: any) => r.url.endsWith('/doc-html'))
+      expect(htmlItem.status).toBe('queued')
+      expect(htmlItem.title).toBe('企业云端部署手册')
+      expect(htmlItem.folderPath).toBe('/云端链接/127.0.0.1')
+      await waitJob(htmlItem.jobId, rdToken)
+
+      const mdItem = urlImport.json.results.find((r: any) => r.url.endsWith('/doc-md.md'))
+      expect(mdItem.status).toBe('queued')
+      expect(mdItem.title).toBe('doc-md.md')
+      await waitJob(mdItem.jobId, rdToken)
+
+      const ssrfDirect = urlImport.json.results.find((r: any) => r.url.includes('169.254.169.254'))
+      expect(ssrfDirect.status).toBe('error')
+      const ssrfRedir = urlImport.json.results.find((r: any) => r.url.endsWith('/ssrf-redirect'))
+      expect(ssrfRedir.status).toBe('error')
+    } finally {
+      docSrv.server.close()
+    }
+
+    // 4. Storage backend safe Edit & Delete guards (super_admin only, cannot delete active default!)
+    const createdSt = await api('/api/wai/storages', {
+      method: 'POST',
+      token: adminToken,
+      body: { name: '临时测试 MinIO', provider: 'MINIO', meta: '127.0.0.1:9000 · bucket: test' },
+    })
+    expect(createdSt.status).toBe(201)
+    const stId = createdSt.json.storage.id
+
+    // Non-admin blocked on update/delete
+    expect((await api(`/api/wai/storages/${stId}`, { method: 'PUT', token: rdToken, body: { name: 'hack' } })).status).toBe(403)
+    expect((await api(`/api/wai/storages/${stId}`, { method: 'DELETE', token: rdToken })).status).toBe(403)
+
+    // Super admin edits storage cleanly
+    const editedSt = await api(`/api/wai/storages/${stId}`, {
+      method: 'PUT',
+      token: adminToken,
+      body: { name: '已更新 MinIO 桶', provider: 'S3', meta: 's3.internal · bucket: prod' },
+    })
+    expect(editedSt.status).toBe(200)
+    expect(editedSt.json.storage.name).toBe('已更新 MinIO 桶')
+    expect(editedSt.json.storage.provider).toBe('S3')
+
+    // Cannot delete active default storage
+    const stList = (await api('/api/wai/storages', { token: adminToken })).json.storages
+    const defaultSt = stList.find((s: any) => s.isDefault)
+    expect(defaultSt).toBeTruthy()
+    expect((await api(`/api/wai/storages/${defaultSt.id}`, { method: 'DELETE', token: adminToken })).status).toBe(400)
+
+    // Deleting non-default storage succeeds
+    expect((await api(`/api/wai/storages/${stId}`, { method: 'DELETE', token: adminToken })).status).toBe(200)
+    const afterList = (await api('/api/wai/storages', { token: adminToken })).json.storages
+    expect(afterList.some((s: any) => s.id === stId)).toBe(false)
+
+    // 5. Knowledge Base RBAC: L1/L2 cannot create (403); L3 dept_admin CAN create (201) but CANNOT delete (403); L4 CAN create & delete (200)
+    const l3Name = `deptadmin_${Date.now().toString().slice(-4)}`
+    await api('/api/wai/users', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        username: l3Name,
+        password: 'Password1!',
+        displayName: '研发部经理',
+        role: 'dept_admin',
+        clearanceLevel: 3,
+        primaryDeptId: 'dept-rd',
+      },
+    })
+    const l3Token = (
+      await api('/api/wai/auth/login', { method: 'POST', body: { username: l3Name, password: 'Password1!' } })
+    ).json.token
+
+    // L1 viewer & L2 contributor CANNOT create KB
+    expect((await api('/api/wai/kbs', { method: 'POST', token: viewerToken, body: { name: 'L1非法库' } })).status).toBe(403)
+    expect((await api('/api/wai/kbs', { method: 'POST', token: rdToken, body: { name: 'L2非法库' } })).status).toBe(403)
+
+    // L3 dept_admin CAN create KB, but CANNOT delete KB
+    const l3Kb = await api('/api/wai/kbs', {
+      method: 'POST',
+      token: l3Token,
+      body: { name: '研发架构专题库', type: 'Wiki', desc: '研发部内部专题' },
+    })
+    expect(l3Kb.status).toBe(201)
+    const createdKbId = l3Kb.json.kb.id
+    expect((await api(`/api/wai/kbs/${createdKbId}`, { method: 'DELETE', token: l3Token })).status).toBe(403)
+
+    // L4 super_admin CAN delete KB
+    expect((await api(`/api/wai/kbs/${createdKbId}`, { method: 'DELETE', token: adminToken })).status).toBe(200)
+    const kbsAfter = (await api('/api/wai/kbs', { token: adminToken })).json.kbs
+    expect(kbsAfter.some((k: any) => k.id === createdKbId)).toBe(false)
+  })
 })

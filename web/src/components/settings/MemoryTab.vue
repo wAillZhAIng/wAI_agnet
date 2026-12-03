@@ -2,12 +2,12 @@
   <div class="space-y-4 text-xs">
     <!-- 1. Master Long-Term Memory Toggle + Provenance & Revocation Controls -->
     <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-5">
-      <div class="flex flex-wrap items-start justify-between gap-4">
-        <div class="space-y-1">
-          <div class="flex items-center gap-2">
-            <h2 class="text-base font-semibold">长期记忆（含来源追踪与撤权实时校验）</h2>
+      <div class="flex items-start justify-between gap-4">
+        <div class="space-y-1 min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-base font-semibold whitespace-nowrap">长期记忆</h2>
             <span
-              class="px-2 py-0.5 rounded-full border text-[11px]"
+              class="px-2 py-0.5 rounded-full border text-[11px] whitespace-nowrap"
               :class="
                 store.longTermMemory.enabled
                   ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
@@ -17,8 +17,8 @@
               {{ store.longTermMemory.enabled ? '● 开启：共享本人已校验记忆' : '○ 关闭：历史信息互不干扰' }}
             </span>
           </div>
-          <p class="text-slate-500">
-            长期记忆严格按当前账号隔离；每次读取注入前，系统会自动重新校验来源文档的当前 ACL 权限，若来源已撤权则立即停用。
+          <p class="text-slate-500 leading-relaxed">
+            按当前账号隔离；读取注入前自动校验来源文档 ACL 权限，来源撤权时立即停用。
           </p>
         </div>
 

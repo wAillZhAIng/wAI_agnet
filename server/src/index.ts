@@ -5,6 +5,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import cors from 'cors'
 import express, { type NextFunction, type Request, type Response } from 'express'
+import multer from 'multer'
 import {
   globalAuthGate,
   hashPassword,
@@ -14,7 +15,8 @@ import {
   toPublicUser,
   verifyPassword,
 } from './auth.js'
-import { executeCloudSyncJob } from './cloudSync.js'
+import { parseAttachmentBuffer, verifyFileMagicBytes } from './attachments/attachmentService.js'
+import { executeCloudSyncJob, fetchAndExtractWebDocument } from './cloudSync.js'
 import { compactConversation, type CompactableMessage } from './contextCompactor.js'
 import { db } from './db.js'
 import { jobQueue } from './jobQueue.js'
@@ -37,6 +39,7 @@ import type {
   ClearanceLevel,
   CloudConnectorConfig,
   DocumentAcl,
+  KnowledgeBaseRecord,
   KnowledgeChunkRecord,
   KnowledgeDocRecord,
   LlamaInstanceConfig,
@@ -788,6 +791,114 @@ app.delete(
   }),
 )
 
+// ==================== Knowledge Bases (L3/L4 Create, L4 Delete) ====================
+
+app.get(
+  '/api/wai/kbs',
+  asyncHandler(async (_req, res) => {
+    res.json({ kbs: await repo.getKnowledgeBases() })
+  }),
+)
+
+app.post(
+  '/api/wai/kbs',
+  asyncHandler(async (req, res) => {
+    const user = req.waiAuth!.effectiveUser
+    if (user.role !== 'super_admin' && user.role !== 'dept_admin') {
+      res.status(403).json({ success: false, message: '仅 L3 部门管理员或 L4 系统管理员可新增知识库' })
+      return
+    }
+    const b = req.body || {}
+    const name = String(b.name || '').trim()
+    if (!name) {
+      res.status(400).json({ success: false, message: '知识库名称不能为空' })
+      return
+    }
+    const kbs = await repo.getKnowledgeBases()
+    if (kbs.some((k) => k.name === name)) {
+      res.status(409).json({ success: false, message: `知识库「${name}」已存在` })
+      return
+    }
+    const allowedTypes = ['文档库', 'Wiki', 'FAQ']
+    const type = typeof b.type === 'string' && allowedTypes.includes(b.type.trim()) ? b.type.trim() : '文档库'
+    const desc = String(b.desc || '').trim() || `${name} 知识库`
+    const ownerDeptId =
+      user.role === 'super_admin' && typeof b.ownerDeptId === 'string' && b.ownerDeptId.trim()
+        ? b.ownerDeptId.trim()
+        : user.primaryDeptId
+
+    const record: KnowledgeBaseRecord = {
+      id: `kb-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      name,
+      type,
+      desc,
+      ownerDeptId,
+      createdBy: user.username,
+      createdAt: new Date().toISOString(),
+    }
+    kbs.push(record)
+    await repo.setKnowledgeBases(kbs)
+    await repo.addAudit(
+      user.id,
+      user.displayName,
+      'kb.create',
+      record.id,
+      `新增归属知识库「${record.name}」(${record.type})`,
+    )
+    res.status(201).json({ success: true, kb: record })
+  }),
+)
+
+app.delete(
+  '/api/wai/kbs/:id',
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const user = req.waiAuth!.effectiveUser
+    if (user.role !== 'super_admin') {
+      res.status(403).json({ success: false, message: '仅 L4 系统管理员可删除知识库' })
+      return
+    }
+    const id = String(req.params.id)
+    const kbs = await repo.getKnowledgeBases()
+    const target = kbs.find((k) => k.id === id)
+    if (!target) {
+      res.status(404).json({ success: false, message: '知识库不存在' })
+      return
+    }
+    if (kbs.length <= 1) {
+      res.status(400).json({ success: false, message: '系统至少需保留一个知识库，无法删除最后一个知识库' })
+      return
+    }
+
+    const docs = await repo.listDocuments()
+    const attached = docs.filter((d) => d.kbId === id)
+    const deleteDocs = req.query.deleteDocs === 'true'
+    if (attached.length > 0 && !deleteDocs) {
+      res.status(400).json({
+        success: false,
+        docCount: attached.length,
+        message: `该知识库下仍有 ${attached.length} 篇文档，请先清理文档或确认连同文档一并删除`,
+      })
+      return
+    }
+
+    for (const d of attached) {
+      await repo.deleteDocument(d.id)
+    }
+
+    const next = kbs.filter((k) => k.id !== id)
+    await repo.setKnowledgeBases(next)
+    await repo.addAudit(
+      req.waiAuth!.realUser.id,
+      req.waiAuth!.realUser.displayName,
+      'kb.delete',
+      target.id,
+      `删除知识库「${target.name}」${attached.length ? `（同时清理 ${attached.length} 篇关联文档与切片）` : ''}`,
+    )
+    res.json({ success: true, deletedDocs: attached.length })
+  }),
+)
+
 // ==================== Knowledge Documents, Full-Content Idempotent Async Ingest & Shared Space ====================
 
 app.get(
@@ -843,6 +954,141 @@ app.get(
   }),
 )
 
+const kbBatchUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024, files: 200 },
+})
+
+const SUPPORTED_KB_DOC_EXTENSIONS = new Set(['.pdf', '.docx', '.xlsx', '.pptx', '.md', '.txt', '.csv', '.json'])
+const MAX_KB_PARSED_CHARS = 300_000
+
+function normalizeFolderPath(raw: string): string {
+  const cleaned = raw.replace(/\\/g, '/').replace(/\/+/g, '/').trim()
+  if (!cleaned || cleaned === '/') return ''
+  const withoutTrailing = cleaned.replace(/\/+$/, '')
+  return withoutTrailing.startsWith('/') ? withoutTrailing : `/${withoutTrailing}`
+}
+
+function decodeMultipartFilename(name: string): string {
+  try {
+    const decoded = Buffer.from(name, 'latin1').toString('utf8')
+    if (!decoded.includes('\ufffd')) return decoded
+  } catch {}
+  return name
+}
+
+function buildAuthorizedDocAcl(
+  user: WaiUserRecord,
+  b: Record<string, any>,
+): { ownerDeptId: string; chunkMode: 'standard' | 'acl'; acl: DocumentAcl } {
+  const chunkMode = b.chunkMode === 'standard' ? 'standard' : 'acl'
+  const ownerDeptId =
+    user.role === 'super_admin' && typeof b.ownerDeptId === 'string' && b.ownerDeptId
+      ? b.ownerDeptId
+      : user.primaryDeptId
+  const requestedLevel = Number(b.acl?.securityLevel || b.securityLevel || 2)
+  const securityLevel = Math.min(4, Math.max(1, requestedLevel)) as ClearanceLevel
+  const visCandidate = b.acl?.visibility || b.visibility
+
+  const acl: DocumentAcl = {
+    visibility: ['private', 'department', 'shared', 'public'].includes(visCandidate) ? visCandidate : 'department',
+    securityLevel,
+    allowDepts: Array.isArray(b.acl?.allowDepts) && b.acl.allowDepts.length ? b.acl.allowDepts : [ownerDeptId],
+    sharedDepts: Array.isArray(b.acl?.sharedDepts) ? b.acl.sharedDepts : [],
+    sharedPermission: ['ai_cite_only', 'read_only', 'read_download'].includes(b.acl?.sharedPermission)
+      ? b.acl.sharedPermission
+      : 'ai_cite_only',
+    allowUsers: Array.isArray(b.acl?.allowUsers) ? b.acl.allowUsers : [],
+    denyUsers: Array.isArray(b.acl?.denyUsers) ? b.acl.denyUsers : [],
+    shareExpiresAt: b.acl?.shareExpiresAt || null,
+    dlp: {
+      maxQuoteCharsPerTurn: Number(b.acl?.dlp?.maxQuoteCharsPerTurn) || 180,
+      maxCumulativeRevealChars: Number(b.acl?.dlp?.maxCumulativeRevealChars) || 520,
+      redactSensitiveFields: b.acl?.dlp?.redactSensitiveFields !== false,
+      shareableSummaryOnly: Boolean(b.acl?.dlp?.shareableSummaryOnly),
+      shareableSummary: String(b.acl?.dlp?.shareableSummary || ''),
+    },
+  }
+  return { ownerDeptId, chunkMode, acl }
+}
+
+async function enqueueKnowledgeDocIngest(params: {
+  user: WaiUserRecord
+  kbId: string
+  folderPath: string
+  name: string
+  origin: 'local' | 'cloud'
+  platform: string
+  parser: string
+  chunkMode: 'standard' | 'acl'
+  ownerDeptId: string
+  acl: DocumentAcl
+  rawContent: string
+  idempotencyKey?: string
+}) {
+  const { user, kbId, folderPath, name, origin, platform, parser, chunkMode, ownerDeptId, acl, rawContent } = params
+  const contentSha256 = crypto.createHash('sha256').update(rawContent).digest('hex')
+  const idempotencyKey =
+    params.idempotencyKey && params.idempotencyKey.trim()
+      ? params.idempotencyKey.trim()
+      : `doc:${crypto
+          .createHash('sha256')
+          .update(`${user.id}|${kbId}|${folderPath}|${name}|${contentSha256}`)
+          .digest('hex')
+          .slice(0, 24)}`
+
+  const docId = `doc-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+  const { job, deduplicated } = await jobQueue.enqueue({
+    type: 'doc.ingest',
+    idempotencyKey,
+    contentSha256,
+    createdBy: user.username,
+    ownerUserId: user.id,
+    ownerDeptId,
+    payload: {
+      docId,
+      kbId,
+      folderPath,
+      name,
+      origin,
+      platform,
+      parser,
+      chunkMode,
+      ownerId: user.id,
+      ownerName: user.displayName,
+      ownerDeptId,
+      acl,
+      rawContent,
+    },
+  })
+
+  if (!deduplicated) {
+    const placeholder: KnowledgeDocRecord = {
+      id: docId,
+      kbId,
+      folderPath,
+      name,
+      origin,
+      platform,
+      parser,
+      chunkMode,
+      ownerId: user.id,
+      ownerName: user.displayName,
+      ownerDeptId,
+      status: 'processing',
+      chunkCount: 0,
+      acl,
+      updatedAt: new Date().toISOString(),
+    }
+    await repo.upsertDocument(placeholder)
+    return { deduplicated: false, document: placeholder, job }
+  }
+
+  const existingDocId = String((job.payload as any)?.docId || docId)
+  const existingDoc = await repo.findDocument(existingDocId)
+  return { deduplicated: true, document: existingDoc, job }
+}
+
 app.post(
   '/api/wai/documents',
   asyncHandler(async (req, res) => {
@@ -858,99 +1104,300 @@ app.post(
       return
     }
     const kbId = String(b.kbId || 'kb-1')
-    const folderPath = String(b.folderPath || '').trim()
-    const chunkMode = b.chunkMode === 'standard' ? 'standard' : 'acl'
+    const folderPath = normalizeFolderPath(String(b.folderPath || ''))
     const rawContent = String(b.sampleContent || b.content || b.rawContent || '')
-    const ownerDeptId =
-      user.role === 'super_admin' && typeof b.ownerDeptId === 'string' && b.ownerDeptId
-        ? b.ownerDeptId
-        : user.primaryDeptId
-    const requestedLevel = Number(b.acl?.securityLevel || b.securityLevel || 2)
-    const securityLevel = Math.min(4, Math.max(1, requestedLevel)) as ClearanceLevel
-    const visCandidate = b.acl?.visibility || b.visibility
+    const { ownerDeptId, chunkMode, acl } = buildAuthorizedDocAcl(user, b)
 
-    const acl: DocumentAcl = {
-      visibility: ['private', 'department', 'shared', 'public'].includes(visCandidate) ? visCandidate : 'department',
-      securityLevel,
-      allowDepts: Array.isArray(b.acl?.allowDepts) && b.acl.allowDepts.length ? b.acl.allowDepts : [ownerDeptId],
-      sharedDepts: Array.isArray(b.acl?.sharedDepts) ? b.acl.sharedDepts : [],
-      sharedPermission: ['ai_cite_only', 'read_only', 'read_download'].includes(b.acl?.sharedPermission)
-        ? b.acl.sharedPermission
-        : 'ai_cite_only',
-      allowUsers: Array.isArray(b.acl?.allowUsers) ? b.acl.allowUsers : [],
-      denyUsers: Array.isArray(b.acl?.denyUsers) ? b.acl.denyUsers : [],
-      shareExpiresAt: b.acl?.shareExpiresAt || null,
-      dlp: {
-        maxQuoteCharsPerTurn: Number(b.acl?.dlp?.maxQuoteCharsPerTurn) || 180,
-        maxCumulativeRevealChars: Number(b.acl?.dlp?.maxCumulativeRevealChars) || 520,
-        redactSensitiveFields: b.acl?.dlp?.redactSensitiveFields !== false,
-        shareableSummaryOnly: Boolean(b.acl?.dlp?.shareableSummaryOnly),
-        shareableSummary: String(b.acl?.dlp?.shareableSummary || ''),
-      },
-    }
-
-    // Full-content SHA-256 idempotency (zero prefix-collision risk!)
-    const contentSha256 = crypto.createHash('sha256').update(rawContent).digest('hex')
-    const idempotencyKey =
-      typeof b.idempotencyKey === 'string' && b.idempotencyKey.trim()
-        ? b.idempotencyKey.trim()
-        : `doc:${crypto
-            .createHash('sha256')
-            .update(`${user.id}|${kbId}|${folderPath}|${name}|${contentSha256}`)
-            .digest('hex')
-            .slice(0, 24)}`
-
-    const docId = `doc-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`
-    const { job, deduplicated } = await jobQueue.enqueue({
-      type: 'doc.ingest',
-      idempotencyKey,
-      contentSha256,
-      createdBy: user.username,
-      ownerUserId: user.id,
+    const result = await enqueueKnowledgeDocIngest({
+      user,
+      kbId,
+      folderPath,
+      name,
+      origin: b.origin === 'cloud' ? 'cloud' : 'local',
+      platform: String(b.platform || '本地上传'),
+      parser: String(b.parser || '内置文档解析器'),
+      chunkMode,
       ownerDeptId,
-      payload: {
-        docId,
-        kbId,
-        folderPath,
-        name,
-        origin: b.origin === 'cloud' ? 'cloud' : 'local',
-        platform: String(b.platform || '本地上传'),
-        parser: String(b.parser || '内置文档解析器'),
-        chunkMode,
-        ownerId: user.id,
-        ownerName: user.displayName,
-        ownerDeptId,
-        acl,
-        rawContent,
-      },
+      acl,
+      rawContent,
+      idempotencyKey: typeof b.idempotencyKey === 'string' ? b.idempotencyKey : undefined,
     })
 
-    if (!deduplicated) {
-      const placeholder: KnowledgeDocRecord = {
-        id: docId,
-        kbId,
-        folderPath,
-        name,
-        origin: b.origin === 'cloud' ? 'cloud' : 'local',
-        platform: String(b.platform || '本地上传'),
-        parser: String(b.parser || '内置文档解析器'),
-        chunkMode,
-        ownerId: user.id,
-        ownerName: user.displayName,
-        ownerDeptId,
-        status: 'processing',
-        chunkCount: 0,
-        acl,
-        updatedAt: new Date().toISOString(),
+    res.status(result.deduplicated ? 200 : 202).json({
+      success: true,
+      deduplicated: result.deduplicated,
+      document: result.document,
+      job: { id: result.job.id, status: result.job.status },
+    })
+  }),
+)
+
+/** Batch local files & folder upload (supports native webkitdirectory + multi-file selection) */
+app.post(
+  '/api/wai/documents/upload-batch',
+  (req, res, next) => {
+    const user = req.waiAuth?.effectiveUser
+    if (!user || user.role === 'viewer') {
+      res.status(403).json({ success: false, message: '只读访客无权上传知识文档' })
+      return
+    }
+    kbBatchUpload.array('files', 200)(req, res, (err: any) => {
+      if (err) {
+        res.status(400).json({ success: false, message: `文件批量上传失败：${err?.message || err}` })
+        return
       }
-      await repo.upsertDocument(placeholder)
-      res.status(202).json({ success: true, deduplicated: false, document: placeholder, job: { id: job.id, status: job.status } })
+      next()
+    })
+  },
+  asyncHandler(async (req, res) => {
+    const user = req.waiAuth!.effectiveUser
+    const files = (req.files as Express.Multer.File[]) || []
+    if (!files.length) {
+      res.status(400).json({ success: false, message: '请先选择至少一个本地文件或文件夹' })
       return
     }
 
-    const existingDocId = String((job.payload as any)?.docId || docId)
-    const existingDoc = await repo.findDocument(existingDocId)
-    res.status(200).json({ success: true, deduplicated: true, document: existingDoc, job: { id: job.id, status: job.status } })
+    const b = req.body || {}
+    const kbId = String(b.kbId || 'kb-1')
+    const { ownerDeptId, chunkMode, acl } = buildAuthorizedDocAcl(user, b)
+
+    let relativePaths: string[] = []
+    if (typeof b.relativePaths === 'string' && b.relativePaths.trim()) {
+      try {
+        const parsed = JSON.parse(b.relativePaths)
+        if (Array.isArray(parsed)) relativePaths = parsed.map((x) => String(x || ''))
+      } catch {}
+    }
+
+    const results: Array<{
+      filename: string
+      folderPath: string
+      status: 'queued' | 'deduplicated' | 'skipped' | 'error'
+      docId?: string
+      jobId?: string
+      reason?: string
+    }> = []
+
+    let queued = 0
+    let deduplicated = 0
+    let skipped = 0
+    let failed = 0
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i]
+      const rawRel = (relativePaths[i] || '').replace(/\\/g, '/').trim()
+      const decodedOriginal = decodeMultipartFilename(file.originalname || `file-${i + 1}`)
+      const filename = rawRel ? path.posix.basename(rawRel) : path.posix.basename(decodedOriginal)
+      const relDir = rawRel && rawRel.includes('/') ? path.posix.dirname(rawRel) : ''
+      const folderPath = relDir && relDir !== '.' ? normalizeFolderPath(relDir) : ''
+
+      // Skip OS metadata / hidden files automatically when syncing whole folders
+      if (filename.startsWith('.') || filename === 'Thumbs.db' || filename === 'desktop.ini') {
+        skipped++
+        results.push({ filename, folderPath, status: 'skipped', reason: '已自动跳过系统隐藏文件' })
+        continue
+      }
+
+      const ext = path.extname(filename).toLowerCase()
+      if (!SUPPORTED_KB_DOC_EXTENSIONS.has(ext)) {
+        skipped++
+        results.push({
+          filename,
+          folderPath,
+          status: 'skipped',
+          reason: `不支持的文件格式 (${ext || '无扩展名'})，支持 PDF/DOCX/XLSX/PPTX/MD/TXT/CSV/JSON`,
+        })
+        continue
+      }
+
+      const magic = verifyFileMagicBytes(file.buffer, ext)
+      if (!magic.valid) {
+        failed++
+        results.push({ filename, folderPath, status: 'error', reason: magic.reason || '文件头校验失败' })
+        continue
+      }
+
+      try {
+        const parsedText = (await parseAttachmentBuffer(file.buffer, filename, file.mimetype)).slice(
+          0,
+          MAX_KB_PARSED_CHARS,
+        )
+        if (!parsedText.trim()) {
+          failed++
+          results.push({ filename, folderPath, status: 'error', reason: '未提取到可索引的正文内容' })
+          continue
+        }
+
+        const enq = await enqueueKnowledgeDocIngest({
+          user,
+          kbId,
+          folderPath,
+          name: filename,
+          origin: 'local',
+          platform: folderPath ? '本地文件夹同步' : '本地批量上传',
+          parser: '内置文档解析器',
+          chunkMode,
+          ownerDeptId,
+          acl,
+          rawContent: parsedText,
+        })
+
+        if (enq.deduplicated) {
+          deduplicated++
+          results.push({
+            filename,
+            folderPath,
+            status: 'deduplicated',
+            docId: enq.document?.id,
+            jobId: enq.job.id,
+          })
+        } else {
+          queued++
+          results.push({
+            filename,
+            folderPath,
+            status: 'queued',
+            docId: enq.document?.id,
+            jobId: enq.job.id,
+          })
+        }
+      } catch (err: any) {
+        failed++
+        results.push({ filename, folderPath, status: 'error', reason: String(err?.message || err) })
+      }
+    }
+
+    await repo.addAudit(
+      user.id,
+      user.displayName,
+      'doc.upload_batch',
+      kbId,
+      `批量上传本地文档 ${files.length} 个：入队 ${queued}，去重 ${deduplicated}，跳过 ${skipped}，失败 ${failed}`,
+    )
+
+    res.status(queued > 0 ? 202 : 200).json({
+      success: queued + deduplicated > 0,
+      summary: { total: files.length, queued, deduplicated, skipped, failed },
+      results,
+    })
+  }),
+)
+
+/** Batch cloud document URL import (supports unlimited URLs with SSRF protection & bounded concurrency) */
+app.post(
+  '/api/wai/documents/import-urls',
+  asyncHandler(async (req, res) => {
+    const user = req.waiAuth!.effectiveUser
+    if (user.role === 'viewer') {
+      res.status(403).json({ success: false, message: '只读访客无权导入云端文档' })
+      return
+    }
+    const b = req.body || {}
+    const rawUrls: unknown[] = Array.isArray(b.urls) ? b.urls : typeof b.url === 'string' ? [b.url] : []
+    const uniqueUrls: string[] = []
+    const seen = new Set<string>()
+    for (const item of rawUrls) {
+      const s = String(item || '').trim()
+      if (!s || seen.has(s)) continue
+      seen.add(s)
+      uniqueUrls.push(s)
+    }
+
+    if (!uniqueUrls.length) {
+      res.status(400).json({ success: false, message: '请填写至少一个有效的文档链接' })
+      return
+    }
+
+    const kbId = String(b.kbId || 'kb-1')
+    const { ownerDeptId, chunkMode, acl } = buildAuthorizedDocAcl(user, b)
+
+    const results: Array<{
+      url: string
+      title?: string
+      folderPath?: string
+      status: 'queued' | 'deduplicated' | 'error'
+      docId?: string
+      jobId?: string
+      reason?: string
+    }> = new Array(uniqueUrls.length)
+
+    let queued = 0
+    let deduplicated = 0
+    let failed = 0
+
+    // Bounded worker pool (concurrency = 4) so unlimited URL lists execute safely and smoothly
+    let cursor = 0
+    const workerCount = Math.min(4, uniqueUrls.length)
+    const runWorker = async () => {
+      while (true) {
+        const idx = cursor++
+        if (idx >= uniqueUrls.length) break
+        const url = uniqueUrls[idx]
+        try {
+          const extracted = await fetchAndExtractWebDocument(url, {
+            isSuperAdmin: user.role === 'super_admin',
+          })
+          const enq = await enqueueKnowledgeDocIngest({
+            user,
+            kbId,
+            folderPath: extracted.folderPath,
+            name: extracted.title,
+            origin: 'cloud',
+            platform: '云端文档链接',
+            parser: '云端链接批量解析',
+            chunkMode,
+            ownerDeptId,
+            acl,
+            rawContent: extracted.content.slice(0, MAX_KB_PARSED_CHARS),
+          })
+
+          if (enq.deduplicated) {
+            deduplicated++
+            results[idx] = {
+              url,
+              title: extracted.title,
+              folderPath: extracted.folderPath,
+              status: 'deduplicated',
+              docId: enq.document?.id,
+              jobId: enq.job.id,
+            }
+          } else {
+            queued++
+            results[idx] = {
+              url,
+              title: extracted.title,
+              folderPath: extracted.folderPath,
+              status: 'queued',
+              docId: enq.document?.id,
+              jobId: enq.job.id,
+            }
+          }
+        } catch (err: any) {
+          failed++
+          results[idx] = {
+            url,
+            status: 'error',
+            reason: String(err?.message || err),
+          }
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+
+    await repo.addAudit(
+      user.id,
+      user.displayName,
+      'doc.import_urls',
+      kbId,
+      `批量解析云端文档链接 ${uniqueUrls.length} 个：入队 ${queued}，去重 ${deduplicated}，失败 ${failed}`,
+    )
+
+    res.status(queued > 0 ? 202 : 200).json({
+      success: queued + deduplicated > 0,
+      summary: { total: uniqueUrls.length, queued, deduplicated, failed },
+      results,
+    })
   }),
 )
 
@@ -1285,7 +1732,7 @@ app.post(
   requireSuperAdmin,
   asyncHandler(async (req, res) => {
     const b = req.body || {}
-    if (!b.name) {
+    if (!b.name || !String(b.name).trim()) {
       res.status(400).json({ success: false, message: '存储名称不能为空' })
       return
     }
@@ -1295,12 +1742,57 @@ app.post(
       name: String(b.name).trim(),
       provider: ['LOCAL', 'MINIO', 'S3', 'OSS', 'COS'].includes(b.provider) ? b.provider : 'LOCAL',
       meta: String(b.meta || '').trim(),
-      isDefault: Boolean(b.isDefault),
+      isDefault: Boolean(b.isDefault) || storages.length === 0,
     }
     if (record.isDefault) storages.forEach((s) => (s.isDefault = false))
     storages.push(record)
     await repo.setStorages(storages)
+    await repo.addAudit(
+      req.waiAuth!.realUser.id,
+      req.waiAuth!.realUser.displayName,
+      'storage.create',
+      record.id,
+      `新增存储后端「${record.name}」(${record.provider})`,
+    )
     res.status(201).json({ success: true, storage: record })
+  }),
+)
+
+app.put(
+  '/api/wai/storages/:id',
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id)
+    const storages = await repo.getStorages()
+    const target = storages.find((s) => s.id === id)
+    if (!target) {
+      res.status(404).json({ success: false, message: '存储配置不存在' })
+      return
+    }
+    const b = req.body || {}
+    if (typeof b.name === 'string') {
+      const nextName = b.name.trim()
+      if (!nextName) {
+        res.status(400).json({ success: false, message: '存储名称不能为空' })
+        return
+      }
+      target.name = nextName
+    }
+    if (['LOCAL', 'MINIO', 'S3', 'OSS', 'COS'].includes(b.provider)) {
+      target.provider = b.provider
+    }
+    if (typeof b.meta === 'string') {
+      target.meta = b.meta.trim()
+    }
+    await repo.setStorages(storages)
+    await repo.addAudit(
+      req.waiAuth!.realUser.id,
+      req.waiAuth!.realUser.displayName,
+      'storage.update',
+      target.id,
+      `更新存储后端「${target.name}」(${target.provider})`,
+    )
+    res.json({ success: true, storage: target })
   }),
 )
 
@@ -1310,12 +1802,52 @@ app.put(
   asyncHandler(async (req, res) => {
     const id = String(req.params.id)
     const storages = await repo.getStorages()
-    if (!storages.some((s) => s.id === id)) {
+    const target = storages.find((s) => s.id === id)
+    if (!target) {
       res.status(404).json({ success: false, message: '存储配置不存在' })
       return
     }
     storages.forEach((s) => (s.isDefault = s.id === id))
     await repo.setStorages(storages)
+    await repo.addAudit(
+      req.waiAuth!.realUser.id,
+      req.waiAuth!.realUser.displayName,
+      'storage.set_default',
+      target.id,
+      `切换默认存储后端为「${target.name}」`,
+    )
+    res.json({ success: true })
+  }),
+)
+
+app.delete(
+  '/api/wai/storages/:id',
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id)
+    const storages = await repo.getStorages()
+    const target = storages.find((s) => s.id === id)
+    if (!target) {
+      res.status(404).json({ success: false, message: '存储配置不存在' })
+      return
+    }
+    if (storages.length <= 1) {
+      res.status(400).json({ success: false, message: '系统至少需保留一个存储后端，无法删除最后一个配置' })
+      return
+    }
+    if (target.isDefault) {
+      res.status(400).json({ success: false, message: '当前默认使用中的存储后端不可删除，请先将其他存储后端设为默认' })
+      return
+    }
+    const next = storages.filter((s) => s.id !== id)
+    await repo.setStorages(next)
+    await repo.addAudit(
+      req.waiAuth!.realUser.id,
+      req.waiAuth!.realUser.displayName,
+      'storage.delete',
+      target.id,
+      `删除非默认存储后端配置「${target.name}」(${target.provider})，未影响已有物理文件`,
+    )
     res.json({ success: true })
   }),
 )

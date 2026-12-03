@@ -5,7 +5,6 @@ import {
   setAuthHeadersState,
   waiApi,
   type AgentConfigRecord,
-  type CloudConnector,
   type ContextPolicyConfig,
   type Department,
   type GgufFileInfo,
@@ -18,7 +17,6 @@ import {
   type MemoryItem,
   type MessageArchiveRecord,
   type ModelConfigRecord,
-  type ParserEngineRecord,
   type PendingApproval,
   type PinnedFactRecord,
   type ReasoningEffort,
@@ -38,7 +36,6 @@ export type SettingsTab =
   | 'models'
   | 'llama'
   | 'ollama'
-  | 'parser'
   | 'storage'
   | 'telemetry'
 
@@ -89,8 +86,11 @@ export interface ChatSession {
 export interface WaiKbItem {
   id: string
   name: string
-  type: '文档库' | 'Wiki' | 'FAQ'
+  type: string
   desc: string
+  ownerDeptId?: string
+  createdBy?: string
+  createdAt?: string
 }
 
 export const useWaiStore = defineStore('wai', () => {
@@ -206,9 +206,7 @@ export const useWaiStore = defineStore('wai', () => {
   })
 
   const models = ref<ModelConfigRecord[]>([])
-  const localParsers = ref<ParserEngineRecord[]>([])
   const storages = ref<StorageBackendRecord[]>([])
-  const cloudConnectors = ref<CloudConnector[]>([])
 
   const kbs = ref<WaiKbItem[]>([
     { id: 'kb-1', name: '核心业务与架构文档库', type: '文档库', desc: '支持普通 Chunk 与 ACL 权限切片双模式' },
@@ -331,9 +329,10 @@ export const useWaiStore = defineStore('wai', () => {
   }
 
   async function refreshAuthorizedData() {
-    const [deptRes, userRes, docRes, sharedRes, scopeRes, memRes, apprRes] = await Promise.all([
+    const [deptRes, userRes, kbRes, docRes, sharedRes, scopeRes, memRes, apprRes] = await Promise.all([
       waiApi.listDepartments(),
       waiApi.listUsers(),
+      waiApi.listKbs(),
       waiApi.listDocuments(),
       waiApi.getSharedSpace(),
       waiApi.getScopeOptions(),
@@ -342,6 +341,9 @@ export const useWaiStore = defineStore('wai', () => {
     ])
     departments.value = deptRes.departments
     users.value = userRes.users
+    if (Array.isArray(kbRes.kbs) && kbRes.kbs.length) {
+      kbs.value = kbRes.kbs
+    }
     documents.value = docRes.documents
     sharedSpace.value = sharedRes
     scopeOptions.value = scopeRes
@@ -465,18 +467,14 @@ export const useWaiStore = defineStore('wai', () => {
     applyTheme()
     if (!authenticated.value) return
     try {
-      const [statusRes, ctxRes, parsersRes, storagesRes, ccRes] = await Promise.all([
+      const [statusRes, ctxRes, storagesRes] = await Promise.all([
         waiApi.getStatus(),
         waiApi.getContextPolicy(),
-        waiApi.listParsers(),
         waiApi.listStorages(),
-        waiApi.listCloudConnectors(),
       ])
       systemStatus.value = statusRes
       contextPolicy.value = ctxRes.policy
-      localParsers.value = parsersRes.parsers
       storages.value = storagesRes.storages
-      cloudConnectors.value = ccRes.connectors
       generalConfig.value.brandName = statusRes.brandName || 'wAi'
       document.title = `${generalConfig.value.brandName} — 知识库工作台`
 
@@ -600,10 +598,8 @@ export const useWaiStore = defineStore('wai', () => {
     ggufDirsStatus,
     ggufFiles,
     ollamaStatus,
-    cloudConnectors,
     kbs,
     models,
-    localParsers,
     storages,
     runningLlamaChat,
     deptName,

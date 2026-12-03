@@ -1,6 +1,6 @@
 # wAi Agent Runtime 执行架构与状态机设计
 
-核心实现：[server/src/agent/runtime.ts](file:///d:/RAGAGENT/server/src/agent/runtime.ts)
+核心实现：[server/src/agent/runtime.ts](../server/src/agent/runtime.ts)
 
 ## 1. 三条统一执行路径（共享同一主模型）
 

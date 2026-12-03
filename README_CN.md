@@ -32,9 +32,9 @@
 ## 四大一级导航
 
 1. **对话**（`web/src/components/ChatView.vue`）：`max-w-5xl` 拓宽极简输入栏（左下顺序：`[✦ 智能体名 ▾]` → `[📎 上传附件]` → `[@]` 多层级范围选择器，支持共享空间/知识库/文件夹/文件），SSE 流式输出、实时取消、来源引用与无超时持久化人工审批。
-2. **知识库**（`web/src/components/KnowledgeView.vue`）：部门知识库、跨部门共享空间、文件夹分组、普通 Chunk / ACL Chunk 双切片模式与文档级 DLP 策略。
-3. **智能体**（`web/src/components/AgentsView.vue`）：方案 C 三栏设计（左智能体列表 + 中统一配置 + 右实时对话预览），创建者决定「仅本人可见」或「共享给本部门」，统一绑定主语言模型、Skills、MCP 工具、知识库与记忆。
-4. **设置中心**（`web/src/components/settings/SettingsView.vue`）：账号与部门权限、长期记忆、统一模型资源注册中心、`llama.cpp` / Ollama 引擎、本地解析与云端文档连接器、存储管理及仅超管可见的系统监控与检索评测面板。
+2. **知识库**（`web/src/components/KnowledgeView.vue`）：持久化归属知识库（L3/L4 新增、L4 删除）、本地电脑「选择文件夹」与「批量选择文件」上传（自动保留目录层级）、云端「`+` 无上限文档链接」批量解析（含 SSRF 校验）、跨部门共享空间、普通/ACL Chunk 双切片模式与文档级 DLP 策略。
+3. **智能体**（`web/src/components/AgentsView.vue`）：三栏设计（左智能体列表 + 中统一配置 + 右实时对话预览），创建者决定「仅本人可见」或「共享给本部门」，统一绑定主语言模型、Skills、MCP 工具、知识库与记忆。
+4. **设置中心**（`web/src/components/settings/SettingsView.vue`）：按角色自适应（普通成员与部门管理员仅展示极简「成员管理 / 长期记忆 / 模型管理」；L4 系统管理员额外提供 `llama.cpp` / Ollama 引擎、支持安全编辑与删除的存储管理、以及监控与检索评测面板）。
 
 ---
 
@@ -61,19 +61,12 @@ TEST_DATABASE_URL="postgres://wai:pass@127.0.0.1:5432/wai_test" npx --prefix ser
 
 ---
 
-## 工程交付文档索引
+## 核心文档索引
 
-全部技术报告与验收证据位于 [`docs/`](docs/) 目录：
+精简后的核心文档位于 [`docs/`](docs/) 目录：
 
-- [ENGINEERING_AUDIT.md](docs/ENGINEERING_AUDIT.md) — 真实源码缺陷审计与修复台账
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — 系统分层架构与模块职责
 - [SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — 统一安全策略、数据出境与 DLP 边界说明
-- [AGENT_RUNTIME.md](docs/AGENT_RUNTIME.md) — Runtime 状态机、ReAct、Goal Verification 与审批恢复
-- [CONTEXT_ENGINEERING.md](docs/CONTEXT_ENGINEERING.md) — 上下文单一数据源、Token 预算与压缩归档
-- [MCP_SKILLS_GUIDE.md](docs/MCP_SKILLS_GUIDE.md) — 官方 MCP SDK 接入与 Skills 渐进式披露
-- [DATABASE_MIGRATION.md](docs/DATABASE_MIGRATION.md) — SQLite / PostgreSQL 迁移与回滚手册
-- [TEST_REPORT.md](docs/TEST_REPORT.md) — 自动化测试执行证据报告
-- [PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md) — 分级切片与高并发基准测试报告
-- [DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) — Docker / 宿主机部署与安全运维手册
-- [ACCEPTANCE_REPORT.md](docs/ACCEPTANCE_REPORT.md) — 正式 `PASS / PARTIAL / BLOCKED` 验收矩阵
+- [AGENT_RUNTIME.md](docs/AGENT_RUNTIME.md) — Runtime 状态机、ReAct、MCP/Skills、审批恢复与追踪
+- [DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) — 一键脚本（自动初始化强密钥）、Docker、SQLite/PostgreSQL 部署与运维手册
 - [CHANGELOG.md](docs/CHANGELOG.md) — 详细变更日志

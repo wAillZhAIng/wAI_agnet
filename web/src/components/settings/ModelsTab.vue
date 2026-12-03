@@ -1,23 +1,23 @@
 <template>
   <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-5 text-xs">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
+      <div class="min-w-0 flex-1">
         <h2 class="text-base font-semibold">统一模型资源注册中心</h2>
-        <p class="text-slate-500 mt-0.5">
-          单一数据源管理主语言模型（供所有智能体绑定）与专业检索模型（Embedding / Rerank），所有 API Key 加密持久化存储
+        <p class="text-slate-500 mt-0.5 leading-relaxed">
+          统一管理主语言模型（Chat / VLM）与检索模型（Embedding / Rerank），所有 API Key 加密持久化存储。
         </p>
       </div>
-      <div class="flex gap-2">
+      <div class="flex items-center gap-2 flex-shrink-0">
         <button
           v-if="store.isSuperAdmin"
           @click="store.settingsTab = 'llama'"
-          class="px-3 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800"
+          class="px-3 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 whitespace-nowrap"
         >
           前往 llama.cpp 引擎
         </button>
         <button
           @click="showAdd = !showAdd"
-          class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500"
+          class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-500 whitespace-nowrap"
         >
           {{ showAdd ? '收起' : '+ 添加模型' }}
         </button>
