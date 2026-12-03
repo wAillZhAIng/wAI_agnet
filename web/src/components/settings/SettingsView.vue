@@ -33,15 +33,14 @@
 
       <!-- Active Tab View -->
       <div class="md:col-span-9 min-w-0">
-        <RbacSettingsTab v-if="store.settingsTab === 'rbac'" />
-        <MemoryTab v-else-if="store.settingsTab === 'memory'" />
+        <MemoryTab v-if="store.settingsTab === 'memory'" />
         <LlamaEngineTab v-else-if="store.settingsTab === 'llama'" />
         <ModelsTab v-else-if="store.settingsTab === 'models'" />
         <OllamaTab v-else-if="store.settingsTab === 'ollama'" />
         <ParserTab v-else-if="store.settingsTab === 'parser'" />
         <StorageTab v-else-if="store.settingsTab === 'storage'" />
         <TelemetryTab v-else-if="store.settingsTab === 'telemetry' && store.isSuperAdmin" />
-        <GeneralTab v-else />
+        <RbacSettingsTab v-else />
       </div>
     </div>
   </div>
@@ -50,7 +49,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useWaiStore, type SettingsTab } from '@/stores/wai'
-import GeneralTab from './GeneralTab.vue'
 import LlamaEngineTab from './LlamaEngineTab.vue'
 import MemoryTab from './MemoryTab.vue'
 import ModelsTab from './ModelsTab.vue'
@@ -68,7 +66,6 @@ const navGroups = computed<Array<{ label: string; items: Array<{ key: SettingsTa
     items: [
       { key: 'rbac', label: '账号与部门权限', tag: 'ACL' },
       { key: 'memory', label: '长期记忆' },
-      { key: 'general', label: '常规与数据库' },
     ],
   },
   {

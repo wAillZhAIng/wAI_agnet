@@ -424,7 +424,7 @@ class Repository {
         id: 'agent-default',
         name: '通用知识助手',
         icon: '✦',
-        description: '默认全能知识库与对话智能体，绑定主语言模型即可直接使用',
+        description: '',
         systemPrompt:
           '你是 wAi 企业知识库智能助手。请严格基于用户提供的授权参考资料、附件或工具结果作答，在结论后使用 [1]、[2] 标注来源引用；如资料未涉及请诚实说明，禁止编造。',
         primaryModelId: 'm-local-chat',

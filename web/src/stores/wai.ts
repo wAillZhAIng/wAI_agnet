@@ -35,7 +35,6 @@ export type MainView = 'chat' | 'kb' | 'agents' | 'settings'
 export type SettingsTab =
   | 'rbac'
   | 'memory'
-  | 'general'
   | 'models'
   | 'llama'
   | 'ollama'

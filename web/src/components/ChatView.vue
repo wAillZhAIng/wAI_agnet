@@ -12,9 +12,6 @@
           <h1 class="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
             {{ greetingText }}
           </h1>
-          <p v-if="currentAgent?.description" class="text-sm text-slate-500 dark:text-slate-400 max-w-xl mx-auto">
-            {{ currentAgent.description }}
-          </p>
         </div>
 
         <!-- Centered Widened Composer in Empty State -->
