@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import AdmZip from 'adm-zip'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 const USE_PG = /^postgres(ql)?:\/\//i.test(process.env.TEST_DATABASE_URL || '')
@@ -1101,5 +1102,94 @@ describe(`Full Harness Integration Suite (${USE_PG ? 'PostgreSQL+pgvector' : 'SQ
     expect((await api(`/api/wai/kbs/${createdKbId}`, { method: 'DELETE', token: adminToken })).status).toBe(200)
     const kbsAfter = (await api('/api/wai/kbs', { token: adminToken })).json.kbs
     expect(kbsAfter.some((k: any) => k.id === createdKbId)).toBe(false)
+
+    // 6. Skill Frontmatter preservation (multi-line YAML, no "SKILL" overwrite, no [] trigger wipe) & ZIP import
+    const skillMd = [
+      '---',
+      'name: 架构评审助手',
+      'version: 2.1',
+      'description: |',
+      '  按企业架构评审规范输出风险点与整改清单',
+      '  覆盖高可用与数据安全',
+      'triggers:',
+      '  - 架构评审',
+      '  - 技术方案',
+      '---',
+      '# 执行步骤',
+      '1. 检查系统边界与安全策略',
+    ].join('\n')
+
+    const skRes = await api('/api/wai/skills', {
+      method: 'POST',
+      token: rdToken,
+      body: {
+        name: 'SKILL', // generic filename MUST NOT override frontmatter name!
+        triggerHints: [], // empty array MUST NOT wipe frontmatter triggers!
+        rawMarkdown: skillMd,
+      },
+    })
+    expect(skRes.status).toBe(201)
+    expect(skRes.json.skill.name).toBe('架构评审助手')
+    expect(skRes.json.skill.version).toBe('2.1')
+    expect(skRes.json.skill.description).toContain('企业架构评审规范')
+    expect(skRes.json.skill.triggerHints).toEqual(['架构评审', '技术方案'])
+
+    // ZIP package upload with SKILL.md + references/ + scripts/
+    const zip = new AdmZip()
+    zip.addFile('weekly-skill/SKILL.md', Buffer.from('---\nname: 周报归档\ntriggers:\n  - 周报\n---\n# SOP\n输出周报', 'utf8'))
+    zip.addFile('weekly-skill/references/template.md', Buffer.from('# 周报模板\n本周进展 / 风险 / 下周计划', 'utf8'))
+    zip.addFile('weekly-skill/scripts/export.py', Buffer.from('print("disabled pending sandbox")', 'utf8'))
+    const zipFd = new FormData()
+    zipFd.append('file', new Blob([new Uint8Array(zip.toBuffer())], { type: 'application/zip' }), 'weekly-skill.zip')
+    const zipRes = await fetch(`${BASE}/api/wai/skills/import-zip`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${rdToken}` },
+      body: zipFd,
+    })
+    expect(zipRes.status).toBe(201)
+    const zipJson: any = await zipRes.json()
+    expect(zipJson.skill.name).toBe('周报归档')
+    expect(zipJson.skill.triggerHints).toEqual(['周报'])
+    expect(zipJson.skill.references?.length).toBe(1)
+    expect(zipJson.skill.hasScripts).toBe(true)
+    expect(zipJson.skill.scriptApproved).toBe(false)
+
+    // 7. MCP Server Edit (PUT) with custom headers & SSE transport
+    const mcpCreated = await api('/api/wai/mcp/servers', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        name: '待编辑 MCP',
+        transport: 'streamable_http',
+        endpoint: `http://127.0.0.1:${MOCK_MCP_PORT}/mcp`,
+        headers: { 'X-Custom-Key': 'secret-val-123' },
+        autoDiscover: false,
+      },
+    })
+    expect(mcpCreated.status).toBe(201)
+    const mcpEditId = mcpCreated.json.server.id
+    expect(mcpCreated.json.server.envKeys).toContain('X-Custom-Key')
+
+    // Non-owner cannot edit admin's MCP server
+    expect(
+      (await api(`/api/wai/mcp/servers/${mcpEditId}`, { method: 'PUT', token: rdToken, body: { name: 'hijack' } })).status,
+    ).toBe(403)
+
+    // Admin edits name & headers and discovers tools cleanly
+    const mcpUpdated = await api(`/api/wai/mcp/servers/${mcpEditId}`, {
+      method: 'PUT',
+      token: adminToken,
+      body: {
+        name: '已更新 MCP',
+        transport: 'streamable_http',
+        endpoint: `http://127.0.0.1:${MOCK_MCP_PORT}/mcp`,
+        headers: { 'X-Custom-Key': 'secret-val-456', 'X-Tenant': 'rd' },
+        autoDiscover: true,
+      },
+    })
+    expect(mcpUpdated.status).toBe(200)
+    expect(mcpUpdated.json.server.name).toBe('已更新 MCP')
+    expect(mcpUpdated.json.server.envKeys).toEqual(expect.arrayContaining(['X-Custom-Key', 'X-Tenant']))
+    expect(mcpUpdated.json.tools.length).toBeGreaterThan(0)
   })
 })

@@ -2,6 +2,11 @@
 
 ## [2026-12-02] 知识库批量导入、权限分级、设置中心美化与一键启动加固
 
+### MCP 与 Skill 识别、导入与治理升级
+- 修复 MCP 新发现工具在前端缺少「启用/停用」开关导致默认拦截的 P0 缺陷，新增单工具启停与「一键启用全部」快捷操作。
+- 新增标准 MCP JSON 一键粘贴自动识别（兼容 `mcpServers` 单服务与多服务批量接入），补齐 `SSEClientTransport`（旧版 `/sse` 兼容）、自定义 HTTP Headers、Stdio `env` 环境变量加密存储、`PUT /api/wai/mcp/servers/:id` 编辑能力及引号感知参数解析。
+- 修复导入 `SKILL.md` 时文件名 `"SKILL"` 与空触发词覆盖 YAML Frontmatter 的 P0 缺陷，升级 `parseSkillMarkdown` 支持多行 YAML 描述与列表；新增「选择 Skill 文件夹」与 `POST /api/wai/skills/import-zip`（自动识别 `SKILL.md` + `references/`），并对含脚本的 Skill 明确展示「未接入容器沙箱、脚本安全禁用、仅注入 SOP 指导」提示。
+
 ### 知识库与导入体验升级
 - 新增本地批量文件与文件夹上传接口 `POST /api/wai/documents/upload-batch`：前端支持原生「选择文件夹」（`webkitdirectory` 自动保留子目录层级供对话 `@` 检索）与「批量选择文件」，自动过滤系统隐藏文件，内置 UTF-8 路径还原、Magic-Byte 校验与非管理员 `ownerDeptId` 锁定。
 - 新增云端文档链接批量解析接口 `POST /api/wai/documents/import-urls`：前端支持点击 `+` 无上限添加文档链接与多行粘贴自动拆分，后端以受控并发池抓取网页/Markdown/PDF/Office 文档，并对初始地址及全部 `301/302` 重定向跳点执行 SSRF 校验。

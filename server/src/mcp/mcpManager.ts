@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { redactSensitiveText } from '../ragEngine.js'
@@ -99,10 +100,10 @@ async function withOfficialMcpClient<T>(
     { capabilities: {} },
   )
 
-  let transport: StdioClientTransport | StreamableHTTPClientTransport
+  let transport: StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport
 
-  if (server.transport === 'streamable_http') {
-    if (!server.endpoint) throw new Error('未配置 MCP Streamable HTTP Endpoint')
+  if (server.transport === 'streamable_http' || server.transport === 'sse') {
+    if (!server.endpoint) throw new Error('未配置 MCP 远端 Endpoint URL')
     const destCheck = await securityPolicy.validateEndpointDestination(server.endpoint, {
       isSuperAdmin: true, // Server record already validated on creation; re-validate DNS/metadata SSRF
       allowUnapprovedPrivateIp: true,
@@ -110,15 +111,46 @@ async function withOfficialMcpClient<T>(
     if (!destCheck.allowed) {
       throw new Error(destCheck.reason || 'MCP 目标地址被安全出境策略拦截')
     }
-    const auth = decryptSecret(server.authEnc || '')
     const headers: Record<string, string> = {}
-    if (auth) headers['Authorization'] = auth.startsWith('Bearer ') ? auth : `Bearer ${auth}`
-    transport = new StreamableHTTPClientTransport(new URL(server.endpoint), {
-      requestInit: {
-        headers,
-        redirect: 'error', // Block silent SSRF redirect hops
-      },
-    })
+    // Decrypt custom HTTP headers stored in envEnc (used for headers on remote HTTP/SSE transports)
+    if (server.envEnc) {
+      try {
+        const parsedHeaders = JSON.parse(decryptSecret(server.envEnc) || '{}') as Record<string, unknown>
+        if (parsedHeaders && typeof parsedHeaders === 'object') {
+          for (const [k, v] of Object.entries(parsedHeaders)) {
+            if (k.trim() && v !== undefined && v !== null) headers[k.trim()] = String(v)
+          }
+        }
+      } catch {}
+    }
+    const auth = decryptSecret(server.authEnc || '')
+    if (auth && !Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')) {
+      headers['Authorization'] = auth.startsWith('Bearer ') ? auth : `Bearer ${auth}`
+    }
+
+    if (server.transport === 'sse') {
+      transport = new SSEClientTransport(new URL(server.endpoint), {
+        requestInit: {
+          headers,
+          redirect: 'error',
+        },
+        eventSourceInit: {
+          fetch: (url, init) =>
+            fetch(url, {
+              ...init,
+              headers: { ...(init?.headers as Record<string, string> | undefined), ...headers },
+              redirect: 'error',
+            }),
+        },
+      })
+    } else {
+      transport = new StreamableHTTPClientTransport(new URL(server.endpoint), {
+        requestInit: {
+          headers,
+          redirect: 'error', // Block silent SSRF redirect hops
+        },
+      })
+    }
   } else {
     if (!server.command) throw new Error('未配置 Stdio MCP 命令')
     validateStdioCommand(server.command)

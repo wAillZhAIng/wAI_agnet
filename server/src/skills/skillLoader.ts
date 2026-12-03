@@ -1,8 +1,39 @@
 import crypto from 'node:crypto'
+import path from 'node:path'
+import AdmZip from 'adm-zip'
 import { repo } from '../store.js'
 import type { SkillRecord, SkillReferenceDoc } from '../types.js'
 
-/** Parses a SKILL.md document (YAML-like frontmatter + markdown body) */
+const MAX_SKILL_ZIP_BYTES = 10 * 1024 * 1024 // 10 MB
+const MAX_SKILL_ZIP_ENTRIES = 200
+const MAX_SKILL_ZIP_UNCOMPRESSED = 15 * 1024 * 1024 // 15 MB ZIP-bomb guard
+const MAX_SKILL_REFERENCES = 20
+const MAX_REF_CHARS = 24_000
+
+const REFERENCE_TEXT_EXTS = new Set(['.md', '.txt', '.json', '.yaml', '.yml', '.csv'])
+const SCRIPT_EXTS = new Set(['.py', '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.js', '.mjs', '.ts', '.rb'])
+
+function stripQuotes(s: string): string {
+  const t = s.trim()
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1).trim()
+  }
+  return t
+}
+
+function parseInlineList(val: string): string[] {
+  return val
+    .replace(/^\[|\]$/g, '')
+    .split(/[,，]/)
+    .map((s) => stripQuotes(s))
+    .filter(Boolean)
+}
+
+/**
+ * Parses a standard SKILL.md document (YAML Frontmatter + Markdown body).
+ * Supports single-line values, multi-line block scalars (`|` / `>` / `|-` / `>-`),
+ * inline arrays (`[a, b]`), and multi-line YAML lists (`- item`).
+ */
 export function parseSkillMarkdown(rawMarkdown: string, fallbackName = '自定义 Skill'): {
   name: string
   version: string
@@ -11,46 +42,185 @@ export function parseSkillMarkdown(rawMarkdown: string, fallbackName = '自定�
   requiredTools: string[]
   markdownBody: string
 } {
-  const trimmed = rawMarkdown.trim()
-  let name = fallbackName
+  const trimmed = rawMarkdown.replace(/^\uFEFF/, '').trim()
+  let name = ''
   let version = '1.0'
   let description = ''
   let triggerHints: string[] = []
   let requiredTools: string[] = []
   let body = trimmed
 
-  const fmMatch = trimmed.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/)
+  const fmMatch = trimmed.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/)
   if (fmMatch) {
-    const fm = fmMatch[1]
+    const fmLines = fmMatch[1].split(/\r?\n/)
     body = fmMatch[2].trim()
-    for (const line of fm.split(/\r?\n/)) {
-      const m = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/)
+
+    let currentKey = ''
+    let blockMode: '' | 'literal' | 'folded' | 'list' = ''
+    let blockBuf: string[] = []
+
+    const flushBlock = () => {
+      if (!currentKey || !blockBuf.length) {
+        blockBuf = []
+        blockMode = ''
+        return
+      }
+      if (blockMode === 'list') {
+        const items = blockBuf.map((x) => stripQuotes(x)).filter(Boolean)
+        if (currentKey === 'triggers' || currentKey === 'trigger_hints' || currentKey === 'keywords') {
+          triggerHints = items
+        } else if (currentKey === 'tools' || currentKey === 'required_tools' || currentKey === 'allowed-tools') {
+          requiredTools = items
+        }
+      } else {
+        const joined =
+          blockMode === 'folded'
+            ? blockBuf.map((x) => x.trim()).filter(Boolean).join(' ')
+            : blockBuf.join('\n').trim()
+        if (currentKey === 'description' && joined) description = joined
+        else if (currentKey === 'name' && joined) name = joined
+      }
+      blockBuf = []
+      blockMode = ''
+    }
+
+    for (const rawLine of fmLines) {
+      // Continuation line for multi-line scalar or YAML list
+      if (blockMode && (/^\s+/.test(rawLine) || (blockMode === 'list' && /^\s*-\s+/.test(rawLine)) || rawLine.trim() === '')) {
+        if (blockMode === 'list') {
+          const itemMatch = rawLine.match(/^\s*-\s+(.*)$/)
+          if (itemMatch) blockBuf.push(itemMatch[1].trim())
+        } else {
+          blockBuf.push(rawLine.trim())
+        }
+        continue
+      }
+
+      flushBlock()
+
+      const m = rawLine.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/)
       if (!m) continue
       const key = m[1].toLowerCase()
-      const val = m[2].trim().replace(/^["']|["']$/g, '')
+      const rawVal = m[2].trim()
+
+      if (/^[|>][+-]?$/.test(rawVal)) {
+        currentKey = key
+        blockMode = rawVal.startsWith('>') ? 'folded' : 'literal'
+        blockBuf = []
+        continue
+      }
+      if (rawVal === '') {
+        currentKey = key
+        blockMode = 'list'
+        blockBuf = []
+        continue
+      }
+
+      const val = stripQuotes(rawVal)
       if (key === 'name' && val) name = val
       else if (key === 'version' && val) version = val
       else if (key === 'description' && val) description = val
-      else if ((key === 'triggers' || key === 'trigger_hints') && val) {
-        triggerHints = val
-          .replace(/^\[|\]$/g, '')
-          .split(/[,，]/)
-          .map((s) => s.trim().replace(/^["']|["']$/g, ''))
-          .filter(Boolean)
-      } else if ((key === 'tools' || key === 'required_tools') && val) {
-        requiredTools = val
-          .replace(/^\[|\]$/g, '')
-          .split(/[,，]/)
-          .map((s) => s.trim().replace(/^["']|["']$/g, ''))
-          .filter(Boolean)
+      else if ((key === 'triggers' || key === 'trigger_hints' || key === 'keywords') && val) {
+        triggerHints = parseInlineList(val)
+      } else if ((key === 'tools' || key === 'required_tools' || key === 'allowed-tools') && val) {
+        requiredTools = parseInlineList(val)
+      }
+    }
+    flushBlock()
+  }
+
+  if (!name) {
+    // Fallback to first Markdown heading before generic fallbackName
+    const h1 = body.match(/^#\s+(.+)$/m)?.[1]?.trim()
+    name = h1 ? h1.slice(0, 60) : fallbackName
+  }
+
+  if (!description) {
+    description = body.split(/\r?\n/).find((l) => l.trim() && !l.startsWith('#'))?.slice(0, 140) || name
+  }
+  return { name, version, description, triggerHints, requiredTools, markdownBody: body }
+}
+
+/**
+ * Safely unpacks an uploaded Skill ZIP archive (SKILL.md + references/* + scripts/* detection).
+ * Scripts are detected and recorded purely for transparent security display — NEVER executed on host.
+ */
+export function parseSkillZipBuffer(buffer: Buffer, archiveFilename: string): {
+  rawMarkdown: string
+  fallbackName: string
+  references: SkillReferenceDoc[]
+  scriptFiles: string[]
+} {
+  if (!buffer.length) throw new Error('ZIP 文件为空')
+  if (buffer.length > MAX_SKILL_ZIP_BYTES) {
+    throw new Error(`Skill ZIP 超出大小上限 (${Math.round(MAX_SKILL_ZIP_BYTES / 1024 / 1024)} MB)`)
+  }
+  if (buffer.length < 4 || buffer[0] !== 0x50 || buffer[1] !== 0x4b) {
+    throw new Error('文件头不符合 ZIP 归档格式')
+  }
+
+  const zip = new AdmZip(buffer)
+  const entries = zip.getEntries()
+  if (entries.length > MAX_SKILL_ZIP_ENTRIES) {
+    throw new Error(`Skill ZIP 条目数 (${entries.length}) 超出安全上限 (${MAX_SKILL_ZIP_ENTRIES})`)
+  }
+  let totalUncompressed = 0
+  for (const e of entries) {
+    totalUncompressed += Number(e.header?.size || 0)
+    if (totalUncompressed > MAX_SKILL_ZIP_UNCOMPRESSED) {
+      throw new Error('ZIP 解压体积超出安全上限，已拦截（防压缩炸弹）')
+    }
+  }
+
+  let skillMdEntry: AdmZip.IZipEntry | undefined
+  const references: SkillReferenceDoc[] = []
+  const scriptFiles: string[] = []
+
+  for (const entry of entries) {
+    if (entry.isDirectory) continue
+    const norm = entry.entryName.replace(/\\/g, '/').replace(/^\/+/, '')
+    // Reject path traversal & OS junk
+    if (norm.includes('..') || norm.includes('__MACOSX/') || path.posix.basename(norm).startsWith('.')) {
+      continue
+    }
+    const base = path.posix.basename(norm)
+    const lowerBase = base.toLowerCase()
+    const ext = path.posix.extname(lowerBase)
+
+    if (lowerBase === 'skill.md') {
+      if (!skillMdEntry || norm.split('/').length < skillMdEntry.entryName.split('/').length) {
+        skillMdEntry = entry
+      }
+      continue
+    }
+
+    const segments = norm.toLowerCase().split('/')
+    if (segments.includes('scripts') || SCRIPT_EXTS.has(ext)) {
+      scriptFiles.push(norm)
+      continue
+    }
+
+    if (
+      (segments.includes('references') || segments.includes('resources') || segments.includes('examples')) &&
+      REFERENCE_TEXT_EXTS.has(ext) &&
+      references.length < MAX_SKILL_REFERENCES
+    ) {
+      const content = entry.getData().toString('utf8').trim()
+      if (content) {
+        references.push({ name: base, content: content.slice(0, MAX_REF_CHARS) })
       }
     }
   }
 
-  if (!description) {
-    description = body.split(/\r?\n/).find((l) => l.trim() && !l.startsWith('#'))?.slice(0, 120) || name
+  if (!skillMdEntry) {
+    throw new Error('ZIP 包内未找到 SKILL.md 文件（请确认压缩包包含标准的 SKILL.md）')
   }
-  return { name, version, description, triggerHints, requiredTools, markdownBody: body }
+
+  const rawMarkdown = skillMdEntry.getData().toString('utf8').trim()
+  if (!rawMarkdown) throw new Error('SKILL.md 文件内容为空')
+
+  const fallbackName = path.basename(archiveFilename, path.extname(archiveFilename)) || '导入 Skill'
+  return { rawMarkdown, fallbackName, references, scriptFiles }
 }
 
 /**

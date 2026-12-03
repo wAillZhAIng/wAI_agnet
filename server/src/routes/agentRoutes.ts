@@ -12,10 +12,10 @@ import { evaluateAclAccess } from '../ragEngine.js'
 import { circuitBreakers, concurrencyGovernor } from '../resilience.js'
 import { createRateLimiter, encryptSecret } from '../security/crypto.js'
 import { securityPolicy } from '../security/policyEngine.js'
-import { createSkillId, parseSkillMarkdown } from '../skills/skillLoader.js'
+import { createSkillId, parseSkillMarkdown, parseSkillZipBuffer } from '../skills/skillLoader.js'
 import { repo } from '../store.js'
 import { tokenManager } from '../tokenizer.js'
-import type { AgentConfigRecord, ClearanceLevel, ExecutionMode, McpServerRecord, ModelConfigRecord, SkillRecord } from '../types.js'
+import type { AgentConfigRecord, ClearanceLevel, ExecutionMode, McpServerRecord, ModelConfigRecord, SkillRecord, SkillReferenceDoc } from '../types.js'
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -331,12 +331,29 @@ export function registerAgentRoutes(app: Express) {
       }
       const b = req.body || {}
       const rawMd = String(b.rawMarkdown || b.markdownBody || '').trim()
-      const parsed = rawMd ? parseSkillMarkdown(rawMd, String(b.name || '新 Skill')) : null
-      const name = String(b.name || parsed?.name || '').trim()
+      const explicitName = String(b.name || '').trim()
+      const parsed = rawMd ? parseSkillMarkdown(rawMd, explicitName || '新 Skill') : null
+      // Preserve Frontmatter name when explicitName is omitted or is the generic filename "SKILL"
+      const name =
+        explicitName && explicitName.toLowerCase() !== 'skill'
+          ? explicitName
+          : String(parsed?.name || explicitName || '').trim()
       if (!name) {
         res.status(400).json({ success: false, message: 'Skill 名称或 SKILL.md 内容不能为空' })
         return
       }
+      const explicitTriggers = Array.isArray(b.triggerHints)
+        ? b.triggerHints.map((s: unknown) => String(s).trim()).filter(Boolean)
+        : []
+      const explicitTools = Array.isArray(b.requiredTools)
+        ? b.requiredTools.map((s: unknown) => String(s).trim()).filter(Boolean)
+        : []
+      const references: SkillReferenceDoc[] = Array.isArray(b.references)
+        ? b.references
+            .filter((r: any) => r && typeof r.name === 'string' && typeof r.content === 'string' && r.content.trim())
+            .slice(0, 20)
+            .map((r: any) => ({ name: String(r.name).trim(), content: String(r.content).trim().slice(0, 24_000) }))
+        : []
       const scriptFiles = Array.isArray(b.scriptFiles) ? b.scriptFiles.map(String).filter(Boolean) : []
       const hasScripts = Boolean(b.hasScripts) || scriptFiles.length > 0
       const now = new Date().toISOString()
@@ -345,16 +362,13 @@ export function registerAgentRoutes(app: Express) {
         name,
         version: String(b.version || parsed?.version || '1.0'),
         description: String(b.description || parsed?.description || '').trim(),
-        triggerHints: Array.isArray(b.triggerHints)
-          ? b.triggerHints.map(String).filter(Boolean)
-          : parsed?.triggerHints || [],
+        triggerHints: explicitTriggers.length > 0 ? explicitTriggers : parsed?.triggerHints || [],
         markdownBody: parsed ? parsed.markdownBody : String(b.markdownBody || '').trim(),
-        requiredTools: Array.isArray(b.requiredTools)
-          ? b.requiredTools.map(String)
-          : parsed?.requiredTools || [],
+        requiredTools: explicitTools.length > 0 ? explicitTools : parsed?.requiredTools || [],
+        references,
         hasScripts,
         scriptFiles,
-        // Scripts are ALWAYS unapproved by default on import!
+        // Scripts are ALWAYS unapproved & disabled pending container sandbox!
         scriptApproved: false,
         enabled: b.enabled !== false,
         createdBy: user.username,
@@ -362,7 +376,81 @@ export function registerAgentRoutes(app: Express) {
         updatedAt: now,
       }
       await repo.upsertSkill(skill)
-      await repo.addAudit(user.id, user.displayName, 'skill.create', skill.name, `hasScripts=${hasScripts}`)
+      await repo.addAudit(
+        user.id,
+        user.displayName,
+        'skill.create',
+        skill.name,
+        `refs=${references.length} hasScripts=${hasScripts}`,
+      )
+      res.status(201).json({ success: true, skill })
+    }),
+  )
+
+  app.post(
+    '/api/wai/skills/import-zip',
+    (req, res, next) => {
+      const user = req.waiAuth?.effectiveUser
+      if (!user || user.role === 'viewer') {
+        res.status(403).json({ success: false, message: '只读成员无权导入 Skill 压缩包' })
+        return
+      }
+      upload.single('file')(req, res, (err: any) => {
+        if (err) {
+          res.status(400).json({ success: false, message: `上传 Skill ZIP 失败：${err?.message || err}` })
+          return
+        }
+        next()
+      })
+    },
+    asyncHandler(async (req, res) => {
+      const user = req.waiAuth!.effectiveUser
+      const file = req.file
+      if (!file) {
+        res.status(400).json({ success: false, message: '请先选择 .zip 格式的 Skill 压缩包' })
+        return
+      }
+      let decodedName = file.originalname || 'skill.zip'
+      try {
+        const u = Buffer.from(decodedName, 'latin1').toString('utf8')
+        if (!u.includes('\ufffd')) decodedName = u
+      } catch {}
+
+      let unpacked: ReturnType<typeof parseSkillZipBuffer>
+      try {
+        unpacked = parseSkillZipBuffer(file.buffer, decodedName)
+      } catch (err: any) {
+        res.status(400).json({ success: false, message: String(err?.message || err) })
+        return
+      }
+
+      const parsed = parseSkillMarkdown(unpacked.rawMarkdown, unpacked.fallbackName)
+      const now = new Date().toISOString()
+      const skill: SkillRecord = {
+        id: createSkillId(),
+        name: parsed.name,
+        version: parsed.version,
+        description: parsed.description,
+        triggerHints: parsed.triggerHints,
+        markdownBody: parsed.markdownBody,
+        requiredTools: parsed.requiredTools,
+        references: unpacked.references,
+        hasScripts: unpacked.scriptFiles.length > 0,
+        scriptFiles: unpacked.scriptFiles,
+        scriptApproved: false,
+        enabled: true,
+        createdBy: user.username,
+        createdAt: now,
+        updatedAt: now,
+      }
+      await repo.upsertSkill(skill)
+      await repo.addAudit(
+        user.id,
+        user.displayName,
+        'skill.import_zip',
+        skill.name,
+        `refs=${unpacked.references.length} scripts=${unpacked.scriptFiles.length}`,
+      )
       res.status(201).json({ success: true, skill })
     }),
   )
@@ -462,10 +550,11 @@ export function registerAgentRoutes(app: Express) {
         return
       }
       const b = req.body || {}
-      const transport = b.transport === 'stdio' ? 'stdio' : 'streamable_http'
+      const transport: McpServerRecord['transport'] =
+        b.transport === 'stdio' ? 'stdio' : b.transport === 'sse' ? 'sse' : 'streamable_http'
       // Mandatory Security Rule: Local Stdio MCP command execution is Super-Admin ONLY!
       if (transport === 'stdio' && auth.realUser.role !== 'super_admin') {
-        res.status(403).json({ success: false, message: '本地 Stdio MCP 命令属于超级管理员配置，普通成员仅可接入远程 Streamable HTTP' })
+        res.status(403).json({ success: false, message: '本地 Stdio MCP 命令属于超级管理员配置，普通成员仅可接入远程 HTTP / SSE 服务' })
         return
       }
       const name = String(b.name || '').trim()
@@ -473,12 +562,23 @@ export function registerAgentRoutes(app: Express) {
         res.status(400).json({ success: false, message: 'MCP Server 名称不能为空' })
         return
       }
-      const envObj = b.env && typeof b.env === 'object' ? (b.env as Record<string, string>) : {}
-      const envKeys = Object.keys(envObj)
-      const endpointStr = transport === 'streamable_http' ? String(b.endpoint || '').trim() : undefined
-      if (transport === 'streamable_http') {
+      const isRemote = transport === 'streamable_http' || transport === 'sse'
+      const secretMapSrc = isRemote
+        ? b.headers && typeof b.headers === 'object'
+          ? (b.headers as Record<string, string>)
+          : {}
+        : b.env && typeof b.env === 'object'
+          ? (b.env as Record<string, string>)
+          : {}
+      const cleanSecretMap: Record<string, string> = {}
+      for (const [k, v] of Object.entries(secretMapSrc)) {
+        if (k.trim() && v !== undefined && v !== null) cleanSecretMap[k.trim()] = String(v)
+      }
+      const envKeys = Object.keys(cleanSecretMap)
+      const endpointStr = isRemote ? String(b.endpoint || '').trim() : undefined
+      if (isRemote) {
         if (!endpointStr) {
-          res.status(400).json({ success: false, message: 'Streamable HTTP MCP 必须提供 Endpoint URL' })
+          res.status(400).json({ success: false, message: '远程 MCP 必须提供 Endpoint URL' })
           return
         }
         const dest = await securityPolicy.validateEndpointDestination(endpointStr, {
@@ -505,9 +605,9 @@ export function registerAgentRoutes(app: Express) {
         command: transport === 'stdio' ? String(b.command || '').trim() : undefined,
         args: transport === 'stdio' && Array.isArray(b.args) ? b.args.map(String) : [],
         endpoint: endpointStr,
-        envEnc: envKeys.length ? encryptSecret(JSON.stringify(envObj)) : '',
+        envEnc: envKeys.length ? encryptSecret(JSON.stringify(cleanSecretMap)) : '',
         envKeys,
-        authEnc: b.authToken ? encryptSecret(String(b.authToken).trim()) : '',
+        authEnc: isRemote && b.authToken ? encryptSecret(String(b.authToken).trim()) : '',
         allowedDeptIds: Array.isArray(b.allowedDeptIds) ? b.allowedDeptIds.map(String) : [],
         status: 'offline',
         enabled: true,
@@ -523,6 +623,111 @@ export function registerAgentRoutes(app: Express) {
       const refreshed = await repo.findMcpServer(server.id)
       await repo.addAudit(auth.effectiveUser.id, auth.effectiveUser.displayName, 'mcp.create', name, `transport=${transport} online=${discovered.online}`)
       res.status(201).json({
+        success: true,
+        server: refreshed ? { ...refreshed, envEnc: undefined, authEnc: undefined } : undefined,
+        tools: discovered.tools,
+        error: discovered.error,
+      })
+    }),
+  )
+
+  app.put(
+    '/api/wai/mcp/servers/:id',
+    asyncHandler(async (req, res) => {
+      const auth = req.waiAuth!
+      const cur = await repo.findMcpServer(String(req.params.id))
+      if (!cur) {
+        res.status(404).json({ success: false, message: 'MCP Server 不存在' })
+        return
+      }
+      const isSuper = auth.realUser.role === 'super_admin' && !auth.isImpersonating
+      if (!isSuper && cur.createdBy !== auth.effectiveUser.username) {
+        res.status(403).json({ success: false, message: '无权编辑他人创建的 MCP Server' })
+        return
+      }
+      const b = req.body || {}
+      const transport: McpServerRecord['transport'] =
+        b.transport === 'stdio'
+          ? 'stdio'
+          : b.transport === 'sse'
+            ? 'sse'
+            : b.transport === 'streamable_http'
+              ? 'streamable_http'
+              : cur.transport
+      if (transport === 'stdio' && auth.realUser.role !== 'super_admin') {
+        res.status(403).json({ success: false, message: '仅超级管理员可配置本地 Stdio MCP' })
+        return
+      }
+      const name = typeof b.name === 'string' && b.name.trim() ? b.name.trim() : cur.name
+      const isRemote = transport === 'streamable_http' || transport === 'sse'
+      const endpointStr = isRemote
+        ? typeof b.endpoint === 'string'
+          ? b.endpoint.trim()
+          : cur.endpoint
+        : undefined
+      if (isRemote) {
+        if (!endpointStr) {
+          res.status(400).json({ success: false, message: '远程 MCP 必须提供 Endpoint URL' })
+          return
+        }
+        const dest = await securityPolicy.validateEndpointDestination(endpointStr, { isSuperAdmin: isSuper })
+        if (!dest.allowed) {
+          res.status(403).json({ success: false, message: dest.reason || 'MCP Endpoint 被安全出境策略拦截' })
+          return
+        }
+      } else {
+        const nextCmd = typeof b.command === 'string' ? b.command.trim() : cur.command || ''
+        try {
+          validateStdioCommand(nextCmd)
+        } catch (err: any) {
+          res.status(400).json({ success: false, message: String(err?.message || err) })
+          return
+        }
+      }
+
+      let nextEnvEnc = cur.envEnc || ''
+      let nextEnvKeys = cur.envKeys || []
+      const mapCandidate = isRemote ? b.headers : b.env
+      if (mapCandidate && typeof mapCandidate === 'object') {
+        const clean: Record<string, string> = {}
+        for (const [k, v] of Object.entries(mapCandidate as Record<string, unknown>)) {
+          if (k.trim() && v !== undefined && v !== null) clean[k.trim()] = String(v)
+        }
+        nextEnvKeys = Object.keys(clean)
+        nextEnvEnc = nextEnvKeys.length ? encryptSecret(JSON.stringify(clean)) : ''
+      }
+
+      const nextAuthEnc =
+        typeof b.authToken === 'string' && b.authToken.trim()
+          ? encryptSecret(b.authToken.trim())
+          : cur.authEnc || ''
+
+      const updated: McpServerRecord = {
+        ...cur,
+        name,
+        transport,
+        command: transport === 'stdio' ? (typeof b.command === 'string' ? b.command.trim() : cur.command) : undefined,
+        args: transport === 'stdio' ? (Array.isArray(b.args) ? b.args.map(String) : cur.args || []) : [],
+        endpoint: endpointStr,
+        envEnc: nextEnvEnc,
+        envKeys: nextEnvKeys,
+        authEnc: isRemote ? nextAuthEnc : '',
+        allowedDeptIds: Array.isArray(b.allowedDeptIds) ? b.allowedDeptIds.map(String) : cur.allowedDeptIds || [],
+        enabled: typeof b.enabled === 'boolean' ? b.enabled : cur.enabled,
+        updatedAt: new Date().toISOString(),
+      }
+      await repo.upsertMcpServer(updated)
+
+      let discovered: { online: boolean; tools: any[]; error?: string } = {
+        online: updated.status === 'online',
+        tools: await repo.listMcpTools(updated.id),
+      }
+      if (b.autoDiscover !== false) {
+        discovered = await connectAndDiscoverMcpTools(updated.id)
+      }
+      const refreshed = await repo.findMcpServer(updated.id)
+      await repo.addAudit(auth.effectiveUser.id, auth.effectiveUser.displayName, 'mcp.update', updated.name, `transport=${transport}`)
+      res.json({
         success: true,
         server: refreshed ? { ...refreshed, envEnc: undefined, authEnc: undefined } : undefined,
         tools: discovered.tools,

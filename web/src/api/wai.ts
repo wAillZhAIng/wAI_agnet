@@ -187,6 +187,7 @@ export interface SkillRecord {
   triggerHints: string[]
   markdownBody: string
   requiredTools: string[]
+  references?: Array<{ name: string; content: string }>
   hasScripts: boolean
   scriptFiles: string[]
   scriptApproved: boolean
@@ -200,7 +201,7 @@ export interface SkillRecord {
 export interface McpServerRecord {
   id: string
   name: string
-  transport: 'stdio' | 'streamable_http'
+  transport: 'stdio' | 'streamable_http' | 'sse'
   command?: string
   args?: string[]
   endpoint?: string
@@ -692,6 +693,18 @@ export const waiApi = {
   listSkills: () => requestJson<{ skills: SkillRecord[] }>('/api/wai/skills'),
   createSkill: (payload: Record<string, unknown>) =>
     requestJson<{ success: boolean; skill: SkillRecord }>('/api/wai/skills', { method: 'POST', body: JSON.stringify(payload) }),
+  async importSkillZip(file: File): Promise<{ success: boolean; skill: SkillRecord }> {
+    const fd = new FormData()
+    fd.append('file', file)
+    const res = await fetch('/api/wai/skills/import-zip', {
+      method: 'POST',
+      headers: buildAuthHeaders(),
+      body: fd,
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data?.message || `导入 Skill ZIP 失败 (HTTP ${res.status})`)
+    return data
+  },
   updateSkill: (id: string, payload: Record<string, unknown>) =>
     requestJson<{ success: boolean; skill: SkillRecord }>(`/api/wai/skills/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
   approveSkillScripts: (id: string, approved: boolean) =>
@@ -707,6 +720,11 @@ export const waiApi = {
     requestJson<{ success: boolean; server: McpServerRecord; tools: McpToolRecord[]; error?: string }>(
       '/api/wai/mcp/servers',
       { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  updateMcpServer: (id: string, payload: Record<string, unknown>) =>
+    requestJson<{ success: boolean; server: McpServerRecord; tools: McpToolRecord[]; error?: string }>(
+      `/api/wai/mcp/servers/${id}`,
+      { method: 'PUT', body: JSON.stringify(payload) },
     ),
   discoverMcpServer: (id: string) =>
     requestJson<{ success: boolean; server: McpServerRecord; tools: McpToolRecord[]; error?: string }>(

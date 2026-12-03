@@ -248,7 +248,7 @@ export interface SkillRecord {
   updatedAt: string
 }
 
-export type McpTransportType = 'stdio' | 'streamable_http'
+export type McpTransportType = 'stdio' | 'streamable_http' | 'sse'
 export type ToolRiskLevel = 'read' | 'write' | 'egress' | 'high_risk'
 
 export interface McpServerRecord {
